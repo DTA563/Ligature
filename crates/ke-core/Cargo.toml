@@ -1,0 +1,9 @@
+[package]
+name = "ke-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust typing decision engine for Ligature (zero OS calls)"
+
+[lints]
+workspace = true
