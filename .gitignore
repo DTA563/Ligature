@@ -1,0 +1,32 @@
+# Planning & owner documentation (must remain gitignored)
+Planning/
+planning/
+
+# Environment & secrets
+.env
+.env.*
+*.env
+!.env.example
+
+# Local tool artifacts & recordings
+.aider-desk/
+.aider*
+skills-lock.json
+demos/
+
+# Rust / Tauri build artifacts
+target/
+
+# Node / UI / Test artifacts
+node_modules/
+dist/
+.turbo/
+coverage/
+ui/dist/
+playwright-report/
+test-results/
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
