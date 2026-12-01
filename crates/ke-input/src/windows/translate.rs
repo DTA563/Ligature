@@ -1,0 +1,173 @@
+//! Engine-thread Win32 key translation via `ToUnicodeEx`.
+//!
+//! Runs strictly off the hook callback on the engine thread. Passes flag `0x04`
+//! (`ToUnicodeEx` "do not change keyboard state", Win10 1607+) so dead keys in
+//! the foreground application are never corrupted.
+
+use ke_core::{KeyCode, KeyEvent, Modifiers};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, ToUnicodeEx, VIRTUAL_KEY, VK_BACK,
+    VK_CAPITAL, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LCONTROL, VK_LEFT, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+use crate::queue::RawKeyEvent;
+
+/// Win10 1607+ `ToUnicodeEx` flag: do not alter dead-key / keyboard state.
+const TO_UNICODE_NO_STATE_CHANGE: u32 = 0x0000_0004;
+
+fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
+    // SAFETY: `GetAsyncKeyState` reads global key state safely from any thread.
+    (unsafe { GetAsyncKeyState(i32::from(vk.0)) } as u16 & 0x8000) != 0
+}
+
+fn is_vk_toggled(vk: VIRTUAL_KEY) -> bool {
+    // SAFETY: `GetKeyState` reads thread/toggle bit safely.
+    (unsafe { GetKeyState(i32::from(vk.0)) } & 1) != 0
+}
+
+const fn is_pure_modifier(vk: u16) -> bool {
+    matches!(
+        VIRTUAL_KEY(vk),
+        VK_SHIFT
+            | VK_LSHIFT
+            | VK_RSHIFT
+            | VK_CONTROL
+            | VK_LCONTROL
+            | VK_RCONTROL
+            | VK_MENU
+            | VK_LMENU
+            | VK_RMENU
+            | VK_LWIN
+            | VK_RWIN
+            | VK_CAPITAL
+    )
+}
+
+fn map_control_or_navigation(vk: u16) -> Option<KeyCode> {
+    match VIRTUAL_KEY(vk) {
+        VK_SPACE => Some(KeyCode::Space),
+        VK_BACK => Some(KeyCode::Backspace),
+        VK_RETURN => Some(KeyCode::Enter),
+        VK_TAB => Some(KeyCode::Tab),
+        VK_ESCAPE => Some(KeyCode::Escape),
+        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT => {
+            Some(KeyCode::Navigation)
+        }
+        _ => None,
+    }
+}
+
+/// Translates a [`RawKeyEvent`] into a [`KeyEvent`] using the foreground layout.
+#[must_use]
+pub fn translate_raw_event(raw: &RawKeyEvent) -> Option<KeyEvent> {
+    if !raw.is_key_down {
+        return None;
+    }
+
+    let Ok(vk_u16) = u16::try_from(raw.vk_code) else {
+        return None;
+    };
+
+    if is_pure_modifier(vk_u16) {
+        return None;
+    }
+
+    let shift = is_vk_down(VK_SHIFT) || is_vk_down(VK_LSHIFT) || is_vk_down(VK_RSHIFT);
+    let l_ctrl = is_vk_down(VK_LCONTROL);
+    let r_ctrl = is_vk_down(VK_RCONTROL);
+    let l_alt = is_vk_down(VK_LMENU);
+    let r_alt = is_vk_down(VK_RMENU);
+    let ctrl = l_ctrl || r_ctrl || is_vk_down(VK_CONTROL);
+    let alt = l_alt || r_alt || is_vk_down(VK_MENU);
+    let win = is_vk_down(VK_LWIN) || is_vk_down(VK_RWIN);
+    let caps = is_vk_toggled(VK_CAPITAL);
+
+    let is_alt_gr = r_alt && l_ctrl;
+    let modifiers = Modifiers { ctrl, alt, win };
+
+    if let Some(key) = map_control_or_navigation(vk_u16) {
+        return Some(KeyEvent {
+            key,
+            modifiers,
+            seq: raw.seq,
+        });
+    }
+
+    // If Ctrl/Alt/Win is held (and it isn't AltGr producing a symbol), let ke-core
+    // clear its active word buffer without invoking ToUnicodeEx.
+    if modifiers.any_shortcut() && !is_alt_gr {
+        return Some(KeyEvent {
+            key: KeyCode::Navigation,
+            modifiers,
+            seq: raw.seq,
+        });
+    }
+
+    let mut key_state = [0_u8; 256];
+    if shift {
+        key_state[usize::from(VK_SHIFT.0)] = 0x80;
+    }
+    if caps {
+        key_state[usize::from(VK_CAPITAL.0)] = 0x01;
+    }
+    if is_alt_gr {
+        key_state[usize::from(VK_CONTROL.0)] = 0x80;
+        key_state[usize::from(VK_LCONTROL.0)] = 0x80;
+        key_state[usize::from(VK_MENU.0)] = 0x80;
+        key_state[usize::from(VK_RMENU.0)] = 0x80;
+    }
+
+    // SAFETY: `GetForegroundWindow` and `GetWindowThreadProcessId` query thread HKL safely.
+    let hkl = unsafe {
+        let fg = GetForegroundWindow();
+        let tid = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        GetKeyboardLayout(tid)
+    };
+
+    let mut utf16 = [0_u16; 8];
+    // SAFETY: `key_state` is 256 bytes, `utf16` is writable, and flag `0x04` keeps
+    // keyboard/dead-key state unmodified.
+    let count = unsafe {
+        ToUnicodeEx(
+            raw.vk_code,
+            raw.scan_code,
+            &key_state,
+            &mut utf16,
+            TO_UNICODE_NO_STATE_CHANGE,
+            hkl,
+        )
+    };
+
+    if count <= 0 {
+        return None;
+    }
+
+    let slice_len = usize::try_from(count).ok()?.min(utf16.len());
+    let decoded = char::decode_utf16(utf16[..slice_len].iter().copied())
+        .next()
+        .and_then(Result::ok)?;
+
+    if decoded.is_control() {
+        return None;
+    }
+
+    // AltGr combinations produce real characters and must not be treated as shortcuts.
+    let effective_modifiers = if is_alt_gr {
+        Modifiers::default()
+    } else {
+        modifiers
+    };
+
+    Some(KeyEvent {
+        key: KeyCode::Char(decoded),
+        modifiers: effective_modifiers,
+        seq: raw.seq,
+    })
+}

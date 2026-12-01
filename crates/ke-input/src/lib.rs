@@ -5,6 +5,11 @@
 //! `WH_KEYBOARD_LL` hook thread, lock-free queue, `SendInput` batch injector,
 //! and off-hot-path UI Automation context thread.
 
+pub mod queue;
+
+#[cfg(windows)]
+pub mod windows;
+
 use std::collections::VecDeque;
 use std::fmt;
 
@@ -93,14 +98,8 @@ impl InputBackend for MockInputBackend {
     }
 }
 
-/// Windows implementation module (scheduled for M1/M2/M4).
-///
-/// Planned Win32 components:
-/// - Dedicated `WH_KEYBOARD_LL` thread with `catch_unwind`, `LLKHF_INJECTED`
-///   filtering, and zero-allocation lock-free ring enqueue.
-/// - Atomic `SendInput` batch injector (`Backspace*N` + `KEYEVENTF_UNICODE`).
-/// - Off-hot-path WinEvent + UI Automation context detector (`IsPassword`,
-///   process deny-list, integrity level, fullscreen state).
+/// Non-Windows placeholder module.
+#[cfg(not(windows))]
 pub mod windows {}
 
 #[cfg(test)]
