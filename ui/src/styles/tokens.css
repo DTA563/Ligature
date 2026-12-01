@@ -1,0 +1,135 @@
+:root {
+  --paper: #f5f0e6;
+  --paper-2: #ede6d8;
+  --ink: #1b1a17;
+  --ink-2: #4a463e;
+  --ink-3: #6e685c;
+  --vermilion: #c8452c;
+  --indigo: #2f3a8f;
+  --ok: #2e7d5b;
+  --warn: #b7791f;
+  --glass: rgba(255, 252, 246, 0.86);
+  --glass-line: rgba(27, 26, 23, 0.14);
+  --blur: 22px;
+  --r-1: 10px;
+  --r-pill: 999px;
+  --shadow: 0 8px 28px rgba(27, 26, 23, 0.18);
+  --font-serif: "Fraunces", Georgia, serif;
+  --font-sans: "Hanken Grotesk", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono", Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #14120f;
+    --paper-2: #1c1915;
+    --ink: #f1ebdd;
+    --ink-2: #c9c1af;
+    --ink-3: #9a927f;
+    --glass: rgba(28, 25, 21, 0.86);
+    --glass-line: rgba(241, 235, 221, 0.16);
+    --shadow: 0 8px 28px rgba(0, 0, 0, 0.5);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  line-height: 1.5;
+}
+
+.shell {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 2rem 1.5rem 3rem;
+}
+
+.heading {
+  font-family: var(--font-serif);
+  font-size: 2rem;
+  font-weight: 600;
+  margin: 0 0 0.25rem;
+}
+
+.subtitle {
+  color: var(--ink-2);
+  margin: 0 0 1.5rem;
+}
+
+.card {
+  background: var(--paper-2);
+  border: 1px solid var(--glass-line);
+  border-radius: var(--r-1);
+  padding: 1.25rem;
+  margin-bottom: 1.25rem;
+}
+
+.label {
+  display: block;
+  font-weight: 600;
+  margin-bottom: 0.5rem;
+}
+
+.test-input {
+  width: 100%;
+  padding: 0.75rem;
+  border-radius: var(--r-1);
+  border: 1px solid var(--glass-line);
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 1rem;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0.85rem;
+  background: var(--glass);
+  backdrop-filter: blur(var(--blur)) saturate(130%);
+  border: 1px solid var(--glass-line);
+  border-radius: var(--r-pill);
+  box-shadow: var(--shadow);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  transition:
+    opacity 120ms ease-out,
+    transform 120ms ease-out;
+}
+
+.pill-key {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.status-badge {
+  display: inline-block;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--ok);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pill {
+    transition: opacity 1ms linear;
+    transform: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .pill,
+  .card {
+    background: Canvas;
+    color: CanvasText;
+    border: 1px solid CanvasText;
+  }
+}
