@@ -34,14 +34,19 @@ fn run_smoke_check() {
 }
 
 fn main() {
-    if std::env::args().any(|arg| arg == "--smoke") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--smoke") {
         run_smoke_check();
         return;
     }
 
+    let autocorrect = args.iter().any(|arg| arg == "--autocorrect");
+    #[cfg(not(windows))]
+    let _ = autocorrect;
+
     #[cfg(windows)]
     {
-        if let Err(err) = tray::run_tray_app() {
+        if let Err(err) = tray::run_tray_app(autocorrect) {
             eprintln!("[ligature] tray initialization failed: {err}");
             std::process::exit(1);
         }

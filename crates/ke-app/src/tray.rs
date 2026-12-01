@@ -1,4 +1,4 @@
-//! Native Win32 tray icon, `Ctrl+Alt+P` global pause hotkey, and observer loop.
+//! Native Win32 tray icon, `Ctrl+Alt+P` global pause hotkey, and M2 inject loop.
 //!
 //! Logs and displays **only** aggregate counts and callback latency metrics—never
 //! keystrokes, characters, words, or window titles.
@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ke_core::Engine;
+use ke_core::{Engine, EngineDecision};
 use ke_input::queue::{HookSharedState, MetricsSnapshot};
 use ke_input::windows::watchdog::WatchdogHealth;
 use ke_input::windows::WindowsInputBackend;
@@ -40,18 +40,22 @@ const TIMER_TOOLTIP_ID: usize = 1;
 
 const MENU_TOGGLE_PAUSE: usize = 1001;
 const MENU_QUIT: usize = 1002;
+const MENU_TOGGLE_AUTOCORRECT: usize = 1003;
 
-const STATE_ACTIVE: u8 = 0;
-const STATE_PAUSED: u8 = 1;
-const STATE_FAIL_OPEN: u8 = 2;
+const STATE_ACTIVE_OBSERVE: u8 = 0;
+const STATE_ACTIVE_AUTOCORRECT: u8 = 1;
+const STATE_PAUSED: u8 = 2;
+const STATE_FAIL_OPEN: u8 = 3;
 
 static TRAY_STATE: AtomicU8 = AtomicU8::new(STATE_PAUSED);
+static AUTOCORRECT_ENABLED: AtomicBool = AtomicBool::new(false);
 static SHARED_METRICS: std::sync::OnceLock<Arc<HookSharedState>> = std::sync::OnceLock::new();
 static CMD_TX: std::sync::OnceLock<mpsc::Sender<ObserverCommand>> = std::sync::OnceLock::new();
 
 #[derive(Debug, Clone, Copy)]
 enum ObserverCommand {
     TogglePause,
+    ToggleAutocorrect,
     Quit,
 }
 
@@ -90,7 +94,10 @@ fn encode_tooltip(text: &str) -> [u16; 128] {
 
 fn build_tooltip_text(state: u8, snap: MetricsSnapshot) -> String {
     match state {
-        STATE_ACTIVE => format!("Ligature — Active ({} keys)", snap.observed),
+        STATE_ACTIVE_AUTOCORRECT => {
+            format!("Ligature — Autocorrect ({} fixes)", snap.fixes_applied)
+        }
+        STATE_ACTIVE_OBSERVE => format!("Ligature — Observe ({} keys)", snap.observed),
         STATE_FAIL_OPEN => String::from("Ligature — Paused (Fail-Open)"),
         _ => String::from("Ligature — Paused (Ctrl+Alt+P)"),
     }
@@ -101,14 +108,7 @@ fn update_tray_tooltip(hwnd: HWND) {
     let snap = SHARED_METRICS
         .get()
         .map(|s| s.snapshot())
-        .unwrap_or(MetricsSnapshot {
-            observed: 0,
-            injected_skipped: 0,
-            dropped: 0,
-            p99_us: 0,
-            max_us: 0,
-            fail_open: false,
-        });
+        .unwrap_or_default();
 
     let nid = NOTIFYICONDATAW {
         cbSize: u32::try_from(std::mem::size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
@@ -130,13 +130,24 @@ fn show_context_menu(hwnd: HWND) {
             return;
         };
 
-        let toggle_label = if TRAY_STATE.load(Ordering::Acquire) == STATE_ACTIVE {
+        let is_active = matches!(
+            TRAY_STATE.load(Ordering::Acquire),
+            STATE_ACTIVE_OBSERVE | STATE_ACTIVE_AUTOCORRECT
+        );
+        let toggle_label = if is_active {
             w!("Pause Ligature\tCtrl+Alt+P")
         } else {
             w!("Resume Ligature\tCtrl+Alt+P")
         };
 
+        let autocorrect_label = if AUTOCORRECT_ENABLED.load(Ordering::Acquire) {
+            w!("Disable Autocorrect (Observe Only)")
+        } else {
+            w!("Enable Autocorrect (M2)")
+        };
+
         let _ = AppendMenuW(hmenu, MF_STRING, MENU_TOGGLE_PAUSE, toggle_label);
+        let _ = AppendMenuW(hmenu, MF_STRING, MENU_TOGGLE_AUTOCORRECT, autocorrect_label);
         let _ = AppendMenuW(hmenu, MF_STRING, MENU_QUIT, w!("Quit"));
 
         let mut pt = POINT::default();
@@ -188,6 +199,8 @@ unsafe extern "system" fn tray_wnd_proc(
             let cmd_id = w_param.0 & 0xFFFF;
             if cmd_id == MENU_TOGGLE_PAUSE {
                 send_command(ObserverCommand::TogglePause);
+            } else if cmd_id == MENU_TOGGLE_AUTOCORRECT {
+                send_command(ObserverCommand::ToggleAutocorrect);
             } else if cmd_id == MENU_QUIT {
                 send_command(ObserverCommand::Quit);
                 // SAFETY: `hwnd` is our owned message window.
@@ -212,9 +225,18 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 }
 
+fn active_state(autocorrect: bool) -> u8 {
+    if autocorrect {
+        STATE_ACTIVE_AUTOCORRECT
+    } else {
+        STATE_ACTIVE_OBSERVE
+    }
+}
+
 fn state_label(state: u8) -> &'static str {
     match state {
-        STATE_ACTIVE => "active",
+        STATE_ACTIVE_AUTOCORRECT => "autocorrect",
+        STATE_ACTIVE_OBSERVE => "observe",
         STATE_FAIL_OPEN => "fail_open",
         _ => "paused",
     }
@@ -224,10 +246,11 @@ fn print_metrics(state: u8, snap: MetricsSnapshot) {
     println!("[ligature] state={} {snap}", state_label(state));
 }
 
-/// Runs the M1 Windows tray + `Ctrl+Alt+P` hotkey + count-only observer loop.
-pub fn run_tray_app() -> Result<(), String> {
+/// Runs the Windows tray + `Ctrl+Alt+P` hotkey + M2 observe/inject engine loop.
+pub fn run_tray_app(initial_autocorrect: bool) -> Result<(), String> {
     let shared = Arc::new(HookSharedState::new());
     let _ = SHARED_METRICS.set(Arc::clone(&shared));
+    AUTOCORRECT_ENABLED.store(initial_autocorrect, Ordering::Release);
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<ObserverCommand>();
     let _ = CMD_TX.set(cmd_tx);
@@ -281,6 +304,12 @@ pub fn run_tray_app() -> Result<(), String> {
     }
     .is_ok();
 
+    let initial_tip = if initial_autocorrect {
+        "Ligature — Autocorrect (0 fixes)"
+    } else {
+        "Ligature — Observe (0 keys)"
+    };
+
     // SAFETY: `LoadIconW(None, IDI_APPLICATION)` loads a stock application icon.
     let hicon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
     let nid = NOTIFYICONDATAW {
@@ -290,7 +319,7 @@ pub fn run_tray_app() -> Result<(), String> {
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: WM_TRAY_CALLBACK,
         hIcon: hicon,
-        szTip: encode_tooltip("Ligature — Active (0 keys)"),
+        szTip: encode_tooltip(initial_tip),
         ..Default::default()
     };
 
@@ -313,13 +342,17 @@ pub fn run_tray_app() -> Result<(), String> {
         .name(String::from("ligature-observer"))
         .spawn(move || {
             let mut backend = WindowsInputBackend::new(Arc::clone(&shared));
+            backend.set_autocorrect_enabled(initial_autocorrect);
             let mut engine = Engine::new();
             let mut last_logged = shared.snapshot();
             let mut last_log_time = Instant::now();
             let mut watchdog_ticks = 0_u32;
 
             if backend.start_observing().is_ok() {
-                TRAY_STATE.store(STATE_ACTIVE, Ordering::Release);
+                TRAY_STATE.store(
+                    active_state(backend.is_autocorrect_enabled()),
+                    Ordering::Release,
+                );
             } else {
                 TRAY_STATE.store(STATE_FAIL_OPEN, Ordering::Release);
             }
@@ -334,9 +367,22 @@ pub fn run_tray_app() -> Result<(), String> {
                                 backend.stop_observing();
                                 TRAY_STATE.store(STATE_PAUSED, Ordering::Release);
                             } else if backend.start_observing().is_ok() {
-                                TRAY_STATE.store(STATE_ACTIVE, Ordering::Release);
+                                TRAY_STATE.store(
+                                    active_state(backend.is_autocorrect_enabled()),
+                                    Ordering::Release,
+                                );
                             } else {
                                 TRAY_STATE.store(STATE_FAIL_OPEN, Ordering::Release);
+                            }
+                            print_metrics(TRAY_STATE.load(Ordering::Acquire), backend.metrics());
+                            notify_tray(hwnd_raw);
+                        }
+                        ObserverCommand::ToggleAutocorrect => {
+                            let next = !backend.is_autocorrect_enabled();
+                            backend.set_autocorrect_enabled(next);
+                            AUTOCORRECT_ENABLED.store(next, Ordering::Release);
+                            if backend.is_observing() {
+                                TRAY_STATE.store(active_state(next), Ordering::Release);
                             }
                             print_metrics(TRAY_STATE.load(Ordering::Acquire), backend.metrics());
                             notify_tray(hwnd_raw);
@@ -353,9 +399,11 @@ pub fn run_tray_app() -> Result<(), String> {
                 }
 
                 if backend.is_observing() {
-                    let ctx = backend.context();
                     while let Some(ev) = backend.next_event() {
-                        let _ = engine.process_event(&ev, &ctx);
+                        let ctx = backend.context();
+                        if let EngineDecision::Replace(plan) = engine.process_event(&ev, &ctx) {
+                            let _ = backend.inject(&plan);
+                        }
                     }
 
                     watchdog_ticks = watchdog_ticks.wrapping_add(1);
@@ -418,13 +466,20 @@ mod tests {
             observed: 128,
             injected_skipped: 2,
             dropped: 0,
+            fixes_applied: 7,
+            stale_aborted: 1,
+            inject_failed: 0,
             p99_us: 12,
             max_us: 40,
             fail_open: false,
         };
         assert_eq!(
-            build_tooltip_text(STATE_ACTIVE, snap),
-            "Ligature — Active (128 keys)"
+            build_tooltip_text(STATE_ACTIVE_OBSERVE, snap),
+            "Ligature — Observe (128 keys)"
+        );
+        assert_eq!(
+            build_tooltip_text(STATE_ACTIVE_AUTOCORRECT, snap),
+            "Ligature — Autocorrect (7 fixes)"
         );
         assert_eq!(
             build_tooltip_text(STATE_PAUSED, snap),
