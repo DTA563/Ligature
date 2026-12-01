@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ke-core",
+    "crates/ke-input",
+    "crates/ke-store",
+    "crates/ke-app",
+    "tools/typesim",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/DTA563/Ligature"
+authors = ["David Abe"]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+# Keep panic = "unwind" (the default) so WH_KEYBOARD_LL can catch panics with
+# std::panic::catch_unwind and fail open instead of aborting mid-keystroke.

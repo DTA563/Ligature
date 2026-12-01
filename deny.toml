@@ -1,0 +1,35 @@
+# cargo-deny configuration for Ligature
+# Enforces open-source license compliance and bans networking crates in v1.
+
+[advisories]
+version = 2
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    { name = "reqwest", reason = "Ligature v1 is strictly offline (no network crates)" },
+    { name = "hyper", reason = "Ligature v1 is strictly offline (no network crates)" },
+    { name = "ureq", reason = "Ligature v1 is strictly offline (no network crates)" },
+    { name = "tokio-tungstenite", reason = "Ligature v1 is strictly offline (no network crates)" },
+    { name = "tungstenite", reason = "Ligature v1 is strictly offline (no network crates)" },
+    { name = "surf", reason = "Ligature v1 is strictly offline (no network crates)" },
+    { name = "isahc", reason = "Ligature v1 is strictly offline (no network crates)" },
+    { name = "curl", reason = "Ligature v1 is strictly offline (no network crates)" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
