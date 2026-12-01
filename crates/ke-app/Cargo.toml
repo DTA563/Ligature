@@ -1,0 +1,14 @@
+[package]
+name = "ke-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ligature desktop host shell wiring ke-core, ke-input, and ke-store"
+
+[dependencies]
+ke-core = { path = "../ke-core" }
+ke-input = { path = "../ke-input" }
+ke-store = { path = "../ke-store" }
+
+[lints]
+workspace = true
