@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust:
+    name: Rust checks & TypeSim
+    runs-on: windows-latest
+    steps:
+      # NOTE: Pin third-party GitHub Actions to full commit SHAs before first public release.
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace
+      - name: TypeSim replay
+        run: cargo run -p typesim
+      - name: Banned network crates check
+        shell: pwsh
+        run: |
+          $tree = cargo tree -e normal
+          if ($tree -match 'reqwest|hyper|ureq|tokio-tungstenite|tungstenite|surf|isahc|curl') {
+            Write-Error "Banned networking crate detected in dependency tree!"
+            exit 1
+          }
+      - name: cargo-deny check
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+  ui:
+    name: UI typecheck, test & build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - name: Install UI dependencies
+        run: pnpm --dir ui install --ignore-scripts
+      - name: Typecheck
+        run: pnpm --dir ui run typecheck
+      - name: Unit tests
+        run: pnpm --dir ui test
+      - name: Production build
+        run: pnpm --dir ui run build
