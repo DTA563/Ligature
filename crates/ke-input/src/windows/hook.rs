@@ -14,7 +14,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_QUIT, WM_SYSKEYDOWN,
 };
 
-use crate::queue::{handle_raw_hook_event, HookSharedState};
+use crate::queue::{
+    handle_raw_hook_event, HookSharedState, LIGATURE_EXTRA_INFO, LLKHF_INJECTED_FLAG,
+};
 use crate::InputError;
 
 static HOOK_SHARED: OnceLock<Arc<HookSharedState>> = OnceLock::new();
@@ -51,11 +53,16 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 // `KBDLLHOOKSTRUCT` for the duration of this callback.
                 let kbd = unsafe { *(l_param.0 as *const KBDLLHOOKSTRUCT) };
                 if let Some(shared) = HOOK_SHARED.get() {
+                    let flags = if kbd.dwExtraInfo == LIGATURE_EXTRA_INFO {
+                        kbd.flags.0 | LLKHF_INJECTED_FLAG
+                    } else {
+                        kbd.flags.0
+                    };
                     handle_raw_hook_event(
                         shared,
                         kbd.vkCode,
                         kbd.scanCode,
-                        kbd.flags.0,
+                        flags,
                         kbd.time,
                         is_key_down,
                     );

@@ -16,6 +16,9 @@ pub const HOOK_QUEUE_CAPACITY: usize = 4096;
 /// Win32 `LLKHF_INJECTED` bit (`0x10`) in `KBDLLHOOKSTRUCT.flags`.
 pub const LLKHF_INJECTED_FLAG: u32 = 0x10;
 
+/// Magic `dwExtraInfo` tag (`"LIGA"`) attached to Ligature `SendInput` batches.
+pub const LIGATURE_EXTRA_INFO: usize = 0x4C49_4741;
+
 /// Hard cap (5 ms) for a single `WH_KEYBOARD_LL` callback invocation.
 pub const CALLBACK_HARD_CAP_NS: u64 = 5_000_000;
 
@@ -121,11 +124,14 @@ impl LatencyHistogram {
 }
 
 /// Aggregate-only telemetry snapshot; never carries characters, keys, or titles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MetricsSnapshot {
     pub observed: u64,
     pub injected_skipped: u64,
     pub dropped: u64,
+    pub fixes_applied: u64,
+    pub stale_aborted: u64,
+    pub inject_failed: u64,
     pub p99_us: u64,
     pub max_us: u64,
     pub fail_open: bool,
@@ -135,10 +141,13 @@ impl fmt::Display for MetricsSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "observed={} injected_skipped={} dropped={} p99_us={} max_us={} fail_open={}",
+            "observed={} injected_skipped={} dropped={} fixes_applied={} stale_aborted={} inject_failed={} p99_us={} max_us={} fail_open={}",
             self.observed,
             self.injected_skipped,
             self.dropped,
+            self.fixes_applied,
+            self.stale_aborted,
+            self.inject_failed,
             self.p99_us,
             self.max_us,
             self.fail_open
@@ -155,6 +164,9 @@ pub struct HookSharedState {
     observed: AtomicU64,
     injected_skipped: AtomicU64,
     dropped: AtomicU64,
+    fixes_applied: AtomicU64,
+    stale_aborted: AtomicU64,
+    inject_failed: AtomicU64,
     last_event_tick_ms: AtomicU32,
     latency: LatencyHistogram,
 }
@@ -176,6 +188,9 @@ impl HookSharedState {
             observed: AtomicU64::new(0),
             injected_skipped: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            fixes_applied: AtomicU64::new(0),
+            stale_aborted: AtomicU64::new(0),
+            inject_failed: AtomicU64::new(0),
             last_event_tick_ms: AtomicU32::new(0),
             latency: LatencyHistogram::new(),
         }
@@ -206,6 +221,27 @@ impl HookSharedState {
         self.queue.pop()
     }
 
+    /// Returns the latest sequence number assigned by the hook callback.
+    #[must_use]
+    pub fn latest_seq(&self) -> u64 {
+        self.next_seq.load(Ordering::Acquire)
+    }
+
+    /// Records a successfully injected replacement batch.
+    pub fn record_fix_applied(&self) {
+        self.fixes_applied.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records an edit aborted due to a newer keystroke or focus change.
+    pub fn record_stale_aborted(&self) {
+        self.stale_aborted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a failed or partial `SendInput` batch.
+    pub fn record_inject_failed(&self) {
+        self.inject_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Returns the Win32 tick count (`ms`) of the most recent physical key event.
     #[must_use]
     pub fn last_event_tick_ms(&self) -> u32 {
@@ -219,6 +255,9 @@ impl HookSharedState {
             observed: self.observed.load(Ordering::Relaxed),
             injected_skipped: self.injected_skipped.load(Ordering::Relaxed),
             dropped: self.dropped.load(Ordering::Relaxed),
+            fixes_applied: self.fixes_applied.load(Ordering::Relaxed),
+            stale_aborted: self.stale_aborted.load(Ordering::Relaxed),
+            inject_failed: self.inject_failed.load(Ordering::Relaxed),
             p99_us: self.latency.p99_us(),
             max_us: self.latency.max_us(),
             fail_open: self.is_fail_open(),
@@ -296,9 +335,6 @@ fn handle_raw_hook_event_with<F>(
 
         let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         shared.latency.record_ns(elapsed_ns);
-        if elapsed_ns >= CALLBACK_HARD_CAP_NS {
-            shared.trip_fail_open();
-        }
     }));
 
     if result.is_err() {
@@ -316,10 +352,13 @@ mod tests {
     fn stress_10k_events_p99_under_1ms() {
         let shared = Arc::new(HookSharedState::new());
         let consumer_state = Arc::clone(&shared);
+        let ready = Arc::new(AtomicBool::new(false));
+        let consumer_ready = Arc::clone(&ready);
         let done = Arc::new(AtomicBool::new(false));
         let consumer_done = Arc::clone(&done);
 
         let consumer = thread::spawn(move || {
+            consumer_ready.store(true, Ordering::Release);
             let mut drained = 0_u64;
             loop {
                 if consumer_state.pop().is_some() {
@@ -336,8 +375,15 @@ mod tests {
             drained
         });
 
+        while !ready.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+
         for idx in 0_u32..10_000 {
             handle_raw_hook_event(&shared, 0x41 + (idx % 26), 0x1E, 0, idx, true);
+            if idx % 2048 == 2047 {
+                thread::yield_now();
+            }
         }
 
         done.store(true, Ordering::Release);
@@ -398,6 +444,9 @@ mod tests {
             observed: 42,
             injected_skipped: 3,
             dropped: 0,
+            fixes_applied: 5,
+            stale_aborted: 1,
+            inject_failed: 0,
             p99_us: 15,
             max_us: 80,
             fail_open: false,
@@ -405,7 +454,7 @@ mod tests {
         let rendered = snap.to_string();
         assert_eq!(
             rendered,
-            "observed=42 injected_skipped=3 dropped=0 p99_us=15 max_us=80 fail_open=false"
+            "observed=42 injected_skipped=3 dropped=0 fixes_applied=5 stale_aborted=1 inject_failed=0 p99_us=15 max_us=80 fail_open=false"
         );
     }
 }

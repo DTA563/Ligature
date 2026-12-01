@@ -5,6 +5,7 @@
 //! `WH_KEYBOARD_LL` hook thread, lock-free queue, `SendInput` batch injector,
 //! and off-hot-path UI Automation context thread.
 
+pub mod inject;
 pub mod queue;
 
 #[cfg(windows)]
@@ -20,6 +21,10 @@ use ke_core::{ContextSnapshot, EditPlan, KeyEvent};
 pub enum InputError {
     /// Injection sent fewer input events than requested; caller should fail open.
     PartialInjection { expected: usize, sent: usize },
+    /// A newer physical key arrived before the edit could be injected.
+    StaleSequence { expected: u64, latest: u64 },
+    /// Foreground window focus changed before injection.
+    FocusChanged,
     /// Underlying backend is unavailable or unhooked.
     BackendUnavailable(String),
 }
@@ -33,6 +38,13 @@ impl fmt::Display for InputError {
                     "partial SendInput injection: sent {sent} of {expected} events"
                 )
             }
+            Self::StaleSequence { expected, latest } => {
+                write!(
+                    f,
+                    "aborted stale injection (expected seq {expected}, latest seq {latest})"
+                )
+            }
+            Self::FocusChanged => write!(f, "aborted injection due to foreground focus change"),
             Self::BackendUnavailable(reason) => write!(f, "input backend unavailable: {reason}"),
         }
     }
