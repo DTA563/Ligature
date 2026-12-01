@@ -5,6 +5,7 @@
 //! [`MAX_BUFFER_CHARS`] (32) characters and are explicitly zeroised on clear
 //! and drop.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{compiler_fence, Ordering};
 
 /// Maximum number of Unicode scalar values held in the active word buffer.
@@ -206,6 +207,7 @@ impl Drop for WordBuffer {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LastFix {
+    original_word: String,
     original_with_boundary: String,
     replacement_len_chars: usize,
     app_id: String,
@@ -216,6 +218,7 @@ struct LastFix {
 pub struct Engine {
     buffer: WordBuffer,
     last_fix: Option<LastFix>,
+    session_never_correct: BTreeSet<(String, String)>,
 }
 
 impl Engine {
@@ -225,7 +228,13 @@ impl Engine {
         Self {
             buffer: WordBuffer::new(),
             last_fix: None,
+            session_never_correct: BTreeSet::new(),
         }
+    }
+
+    /// Clears all session-learned "never correct" overrides.
+    pub fn clear_session_learning(&mut self) {
+        self.session_never_correct.clear();
     }
 
     /// Returns the number of characters currently held in memory.
@@ -262,6 +271,8 @@ impl Engine {
                 if let Some(fix) = self.last_fix.take() {
                     if fix.app_id == ctx.app_id {
                         self.buffer.clear();
+                        self.session_never_correct
+                            .insert((fix.app_id, fix.original_word.to_lowercase()));
                         return EngineDecision::Replace(EditPlan {
                             // The physical Backspace keystroke already deletes one character
                             // (typically the trailing boundary char) in the target app.
@@ -293,6 +304,16 @@ impl Engine {
         let word = self.buffer.as_string();
         self.buffer.clear();
 
+        let normalized = word.to_lowercase();
+        if self
+            .session_never_correct
+            .iter()
+            .any(|(app, learned)| app == &ctx.app_id && learned == &normalized)
+        {
+            self.last_fix = None;
+            return EngineDecision::NoOp;
+        }
+
         let Some(replacement) = baseline_candidate(&word) else {
             self.last_fix = None;
             return EngineDecision::NoOp;
@@ -317,6 +338,7 @@ impl Engine {
                 original_with_boundary.push(boundary);
 
                 self.last_fix = Some(LastFix {
+                    original_word: word,
                     original_with_boundary,
                     replacement_len_chars: insert_text.chars().count(),
                     app_id: ctx.app_id.clone(),
@@ -335,10 +357,14 @@ const fn is_boundary_punctuation(ch: char) -> bool {
     matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | ')')
 }
 
-/// M0 baseline correction rules prior to M3 SymSpell dictionary integration.
+/// M2 baseline correction rules prior to M3 SymSpell dictionary integration.
 fn baseline_candidate(word: &str) -> Option<&'static str> {
     match word {
         "i" => Some("I"),
+        "teh" => Some("the"),
+        "dont" => Some("don't"),
+        "recieve" => Some("receive"),
+        "taht" => Some("that"),
         _ => None,
     }
 }
@@ -456,5 +482,75 @@ mod tests {
                 insert_text: String::from("i "),
             })
         );
+    }
+
+    #[test]
+    fn m2_fixes_typos_and_learns_from_backspace_undo_per_app() {
+        let notepad = autocorrect_ctx();
+        let mut engine = Engine::new();
+
+        for (seq, ch) in ['t', 'e', 'h'].into_iter().enumerate() {
+            assert_eq!(
+                engine.process_event(&key(KeyCode::Char(ch), seq as u64 + 1), &notepad),
+                EngineDecision::NoOp
+            );
+        }
+        assert_eq!(
+            engine.process_event(&key(KeyCode::Space, 4), &notepad),
+            EngineDecision::Replace(EditPlan {
+                delete_n: 4,
+                insert_text: String::from("the "),
+            })
+        );
+
+        // Undo immediately; engine should restore "teh " and suppress re-correcting it in Notepad.
+        assert_eq!(
+            engine.process_event(&key(KeyCode::Backspace, 5), &notepad),
+            EngineDecision::Replace(EditPlan {
+                delete_n: 3,
+                insert_text: String::from("teh "),
+            })
+        );
+
+        for (seq, ch) in ['t', 'e', 'h'].into_iter().enumerate() {
+            engine.process_event(&key(KeyCode::Char(ch), seq as u64 + 6), &notepad);
+        }
+        assert_eq!(
+            engine.process_event(&key(KeyCode::Space, 9), &notepad),
+            EngineDecision::NoOp
+        );
+
+        // Other apps remain unaffected by Notepad's undo suppression.
+        let mut browser = autocorrect_ctx();
+        browser.app_id = String::from("msedge.exe");
+        for (seq, ch) in ['d', 'o', 'n', 't'].into_iter().enumerate() {
+            engine.process_event(&key(KeyCode::Char(ch), seq as u64 + 10), &browser);
+        }
+        assert_eq!(
+            engine.process_event(&key(KeyCode::Space, 14), &browser),
+            EngineDecision::Replace(EditPlan {
+                delete_n: 5,
+                insert_text: String::from("don't "),
+            })
+        );
+    }
+
+    #[test]
+    fn nigerian_pidgin_words_remain_untouched() {
+        let ctx = autocorrect_ctx();
+        let mut engine = Engine::new();
+
+        for word in ["abeg", "wahala"] {
+            for (idx, ch) in word.chars().enumerate() {
+                assert_eq!(
+                    engine.process_event(&key(KeyCode::Char(ch), idx as u64 + 1), &ctx),
+                    EngineDecision::NoOp
+                );
+            }
+            assert_eq!(
+                engine.process_event(&key(KeyCode::Space, 99), &ctx),
+                EngineDecision::NoOp
+            );
+        }
     }
 }

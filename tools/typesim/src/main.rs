@@ -80,7 +80,18 @@ fn replay(fixture: &Fixture) -> Result<String, String> {
     Ok(doc)
 }
 
-fn m0_fixtures() -> Vec<Fixture> {
+fn word_events(word: &str, start_seq: &mut u64) -> Vec<KeyEvent> {
+    let mut events = Vec::with_capacity(word.len() + 1);
+    for ch in word.chars() {
+        *start_seq += 1;
+        events.push(key(KeyCode::Char(ch), *start_seq));
+    }
+    *start_seq += 1;
+    events.push(key(KeyCode::Space, *start_seq));
+    events
+}
+
+fn m0_and_m2_fixtures() -> Vec<Fixture> {
     let notepad = ContextSnapshot {
         app_id: String::from("notepad.exe"),
         mode: AppMode::Autocorrect,
@@ -92,6 +103,18 @@ fn m0_fixtures() -> Vec<Fixture> {
         mode: AppMode::Autocorrect,
         ..ContextSnapshot::default()
     };
+
+    let mut undo_learn_events = Vec::new();
+    let mut seq = 0_u64;
+    undo_learn_events.extend(word_events("teh", &mut seq));
+    seq += 1;
+    undo_learn_events.push(key(KeyCode::Backspace, seq));
+    undo_learn_events.extend(word_events("teh", &mut seq));
+
+    let mut pidgin_events = Vec::new();
+    let mut pidgin_seq = 0_u64;
+    pidgin_events.extend(word_events("abeg", &mut pidgin_seq));
+    pidgin_events.extend(word_events("wahala", &mut pidgin_seq));
 
     vec![
         Fixture {
@@ -124,7 +147,7 @@ fn m0_fixtures() -> Vec<Fixture> {
         },
         Fixture {
             name: "shortcut_clears_buffer",
-            ctx: notepad,
+            ctx: notepad.clone(),
             events: vec![
                 key(KeyCode::Char('i'), 1),
                 ctrl_key('a', 2),
@@ -132,11 +155,41 @@ fn m0_fixtures() -> Vec<Fixture> {
             ],
             expected_final_text: "i ",
         },
+        Fixture {
+            name: "teh_autocorrect",
+            ctx: notepad.clone(),
+            events: {
+                let mut s = 0;
+                word_events("teh", &mut s)
+            },
+            expected_final_text: "the ",
+        },
+        Fixture {
+            name: "dont_autocorrect",
+            ctx: notepad.clone(),
+            events: {
+                let mut s = 0;
+                word_events("dont", &mut s)
+            },
+            expected_final_text: "don't ",
+        },
+        Fixture {
+            name: "undo_teaches_session_never_correct",
+            ctx: notepad.clone(),
+            events: undo_learn_events,
+            expected_final_text: "teh teh ",
+        },
+        Fixture {
+            name: "nigerian_pidgin_untouched",
+            ctx: notepad,
+            events: pidgin_events,
+            expected_final_text: "abeg wahala ",
+        },
     ]
 }
 
 fn run_all() -> Result<usize, Vec<String>> {
-    let fixtures = m0_fixtures();
+    let fixtures = m0_and_m2_fixtures();
     let total = fixtures.len();
     let mut errors = Vec::new();
 
