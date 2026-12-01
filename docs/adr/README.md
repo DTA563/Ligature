@@ -12,3 +12,4 @@
 | 0008 | Fail-closed (`suggest-only`) on unknown UI contexts | Planned |
 | 0009 | Dual MIT / Apache-2.0 open-source license | Planned |
 | 0010 | GitHub Releases + Microsoft Store MSIX distribution | Planned |
+| [0011](0011-ke-input-dependencies.md) | `ke-input` allow-listed dependencies (`windows`, `crossbeam-queue`) | Accepted |
