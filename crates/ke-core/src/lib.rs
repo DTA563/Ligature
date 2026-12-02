@@ -400,6 +400,7 @@ impl Engine {
             }
             KeyCode::Enter => {
                 let decision = if self.buffer.is_empty() {
+                    self.buffer.clear();
                     EngineDecision::NoOp
                 } else {
                     self.evaluate_boundary('\n', ctx)
@@ -433,6 +434,7 @@ impl Engine {
             }
             KeyCode::Space => {
                 if self.buffer.is_empty() {
+                    self.buffer.clear();
                     self.in_inline_compound = false;
                     if self.pending_sentence_end {
                         self.at_sentence_start = self.config.sentence_capitalisation;
@@ -843,6 +845,22 @@ mod tests {
         assert_eq!(feed_text(&mut engine, "omw ", &ctx), "On my way! ");
         assert_eq!(feed_text(&mut engine, "o. s. ", &ctx), "ọ ṣ ");
         assert_eq!(feed_text(&mut engine, "abeg  ", &ctx), "abeg. ");
+    }
+
+    #[test]
+    fn overflowed_buffer_recovers_after_space_and_enter() {
+        let mut engine = Engine::new();
+        let ctx = ContextSnapshot {
+            app_id: String::from("notepad.exe"),
+            mode: AppMode::Autocorrect,
+            ..ContextSnapshot::default()
+        };
+        let long_token = "a".repeat(40);
+        let output = feed_text(&mut engine, &format!("{long_token} teh "), &ctx);
+        assert_eq!(output, format!("{long_token} the "));
+
+        let output_enter = feed_text(&mut engine, &format!("{long_token}\nteh "), &ctx);
+        assert_eq!(output_enter, format!("{long_token}\nthe "));
     }
 }
 
