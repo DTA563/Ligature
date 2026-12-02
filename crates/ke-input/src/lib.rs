@@ -5,6 +5,7 @@
 //! `WH_KEYBOARD_LL` hook thread, lock-free queue, `SendInput` batch injector,
 //! and off-hot-path UI Automation context thread.
 
+pub mod caret;
 pub mod inject;
 pub mod policy;
 pub mod queue;

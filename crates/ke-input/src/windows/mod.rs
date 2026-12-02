@@ -1,5 +1,6 @@
 //! Windows `InputBackend` implementation covering Observe (M1), Inject (M2), and Context (M4).
 
+pub mod caret;
 pub mod context;
 pub mod hook;
 pub mod inject;
