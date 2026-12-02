@@ -1,0 +1,181 @@
+import { mockBackend } from "./mockBackend";
+import type {
+  AppMode,
+  AppRuleDto,
+  EngineOptionsDto,
+  LedgerEntryDto,
+  SettingsExportDto,
+  SnippetDto,
+  StatusDto,
+  Strength,
+  TestFieldInput,
+  TestFieldResult,
+  UserWordDto,
+  WordKind,
+} from "./types";
+
+interface TauriInternals {
+  invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+}
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: TauriInternals;
+  }
+}
+
+function shouldUseMock(): boolean {
+  if (import.meta.env?.VITE_MOCK_IPC === "1") {
+    return true;
+  }
+  return (
+    typeof window === "undefined" ||
+    typeof window.__TAURI_INTERNALS__?.invoke !== "function"
+  );
+}
+
+async function invokeIpc<T>(
+  cmd: string,
+  args: Record<string, unknown> | undefined,
+  mockFn: () => T,
+): Promise<T> {
+  if (shouldUseMock()) {
+    return mockFn();
+  }
+  return window.__TAURI_INTERNALS__!.invoke<T>(cmd, args);
+}
+
+export const ipcClient = {
+  isMockMode(): boolean {
+    return shouldUseMock();
+  },
+
+  getStatus(): Promise<StatusDto> {
+    return invokeIpc("get_status", undefined, () => mockBackend.getStatus());
+  },
+
+  setEnabled(enabled: boolean): Promise<StatusDto> {
+    return invokeIpc("set_enabled", { enabled }, () =>
+      mockBackend.setEnabled(enabled),
+    );
+  },
+
+  setMode(exe: string, mode: AppMode): Promise<AppRuleDto[]> {
+    return invokeIpc("set_mode", { exe, mode }, () =>
+      mockBackend.setMode(exe, mode),
+    );
+  },
+
+  removeAppRule(exe: string): Promise<AppRuleDto[]> {
+    return invokeIpc("remove_app_rule", { exe }, () =>
+      mockBackend.removeAppRule(exe),
+    );
+  },
+
+  listApps(): Promise<AppRuleDto[]> {
+    return invokeIpc("list_apps", undefined, () => mockBackend.listApps());
+  },
+
+  addWord(word: string, kind: WordKind = "personal"): Promise<UserWordDto[]> {
+    return invokeIpc("add_word", { word, kind }, () =>
+      mockBackend.addWord(word, kind),
+    );
+  },
+
+  removeWord(word: string): Promise<UserWordDto[]> {
+    return invokeIpc("remove_word", { word }, () =>
+      mockBackend.removeWord(word),
+    );
+  },
+
+  listWords(): Promise<UserWordDto[]> {
+    return invokeIpc("list_words", undefined, () => mockBackend.listWords());
+  },
+
+  upsertSnippet(snippet: SnippetDto): Promise<SnippetDto[]> {
+    return invokeIpc("upsert_snippet", { snippet }, () =>
+      mockBackend.upsertSnippet(snippet),
+    );
+  },
+
+  removeSnippet(trigger: string): Promise<SnippetDto[]> {
+    return invokeIpc("remove_snippet", { trigger }, () =>
+      mockBackend.removeSnippet(trigger),
+    );
+  },
+
+  listSnippets(): Promise<SnippetDto[]> {
+    return invokeIpc("list_snippets", undefined, () =>
+      mockBackend.listSnippets(),
+    );
+  },
+
+  getOptions(): Promise<EngineOptionsDto> {
+    return invokeIpc("get_options", undefined, () => mockBackend.getOptions());
+  },
+
+  setStrength(strength: Strength): Promise<EngineOptionsDto> {
+    return invokeIpc("set_strength", { strength }, () =>
+      mockBackend.setStrength(strength),
+    );
+  },
+
+  setEngineOptions(options: EngineOptionsDto): Promise<EngineOptionsDto> {
+    return invokeIpc("set_engine_options", { options }, () =>
+      mockBackend.setEngineOptions(options),
+    );
+  },
+
+  getLedger(): Promise<LedgerEntryDto[]> {
+    return invokeIpc("get_ledger", undefined, () => mockBackend.getLedger());
+  },
+
+  setLedgerEnabled(enabled: boolean): Promise<LedgerEntryDto[]> {
+    return invokeIpc("set_ledger_enabled", { enabled }, () =>
+      mockBackend.setLedgerEnabled(enabled),
+    );
+  },
+
+  undoLedgerEntry(id: number): Promise<LedgerEntryDto[]> {
+    return invokeIpc("undo_ledger_entry", { id }, () =>
+      mockBackend.undoLedgerEntry(id),
+    );
+  },
+
+  wipeEverything(): Promise<void> {
+    return invokeIpc("wipe_everything", undefined, () =>
+      mockBackend.wipeEverything(),
+    );
+  },
+
+  async exportSettingsJson(): Promise<SettingsExportDto> {
+    if (shouldUseMock()) {
+      return mockBackend.exportSettingsJson();
+    }
+    const raw = await window.__TAURI_INTERNALS__!.invoke<
+      SettingsExportDto | string
+    >("export_settings_json");
+    if (typeof raw === "string") {
+      return JSON.parse(raw) as SettingsExportDto;
+    }
+    return raw;
+  },
+
+  evalTestField(input: TestFieldInput): Promise<TestFieldResult> {
+    return Promise.resolve(mockBackend.evalTestField(input));
+  },
+
+  acceptTestFieldSuggestion(
+    text: string,
+    suggestion: {
+      original: string;
+      candidate: string;
+      startOffset: number;
+      endOffset: number;
+    },
+  ): Promise<{ text: string; ledgerUpdated: boolean }> {
+    return Promise.resolve(
+      mockBackend.acceptTestFieldSuggestion(text, suggestion),
+    );
+  },
+};
