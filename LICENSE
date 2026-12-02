@@ -1,0 +1,16 @@
+# Ligature Dual License (`MIT OR Apache-2.0`)
+
+Copyright (c) 2026 David Abe
+
+Ligature is dual-licensed under your choice of either:
+
+- **MIT License** — see [`LICENSE-MIT`](LICENSE-MIT)
+- **Apache License, Version 2.0** — see [`LICENSE-APACHE`](LICENSE-APACHE)
+
+This matches the `license = "MIT OR Apache-2.0"` declaration in [`Cargo.toml`](Cargo.toml) and follows standard Rust ecosystem practice (see [ADR 0009](docs/adr/0009-license-choice.md)).
+
+You may use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of this software under the terms of **either** the MIT License **or** the Apache License, Version 2.0, at your option.
+
+## Contributions
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Ligature by you, as defined in the Apache-2.0 license, shall be dual-licensed as above (`MIT OR Apache-2.0`), without any additional terms or conditions.
