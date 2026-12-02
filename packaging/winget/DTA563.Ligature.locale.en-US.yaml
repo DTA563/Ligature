@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: DTA563.Ligature
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: David Abe
+PublisherUrl: https://github.com/DTA563/Ligature
+PublisherSupportUrl: https://github.com/DTA563/Ligature/issues
+PrivacyUrl: https://github.com/DTA563/Ligature/blob/main/PRIVACY.md
+PackageName: Ligature
+PackageUrl: https://github.com/DTA563/Ligature
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/DTA563/Ligature/blob/main/LICENSE
+Copyright: Copyright (c) 2026 David Abe. Dual-licensed under MIT OR Apache-2.0.
+ShortDescription: Offline typing assistant (keyboard hook)
+Description: >-
+  100% offline, open-source Windows typing assistant with Nigerian English,
+  Nigerian Pidgin, local plain-text snippets, and fail-closed privacy controls.
+Moniker: ligature
+Tags:
+  - autocorrect
+  - offline
+  - privacy
+  - snippets
+  - typing-assistant
+  - windows
+ReleaseNotesUrl: https://github.com/DTA563/Ligature/releases/tag/v0.1.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

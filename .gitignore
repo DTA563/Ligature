@@ -23,6 +23,7 @@ dist/
 .turbo/
 coverage/
 ui/dist/
+*.tsbuildinfo
 playwright-report/
 test-results/
 
