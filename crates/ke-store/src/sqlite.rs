@@ -9,7 +9,9 @@ use std::path::Path;
 use ke_core::AppMode;
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::{AppRule, NeverCorrect, SettingsStore, Snippet, StoreError, UserWord, WordKind};
+use crate::{
+    AppRule, NeverCorrect, Setting, SettingsStore, Snippet, StoreError, UserWord, WordKind,
+};
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -130,6 +132,24 @@ impl SettingsStore for SqliteStore {
         Ok(())
     }
 
+    fn list_settings(&self) -> Result<Vec<Setting>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM setting ORDER BY key")
+            .map_err(|err| StoreError::Database(err.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(Setting {
+                    key: row.get(0)?,
+                    value: row.get(1)?,
+                })
+            })
+            .map_err(|err| StoreError::Database(err.to_string()))?;
+
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|err| StoreError::Database(err.to_string()))
+    }
+
     fn list_app_rules(&self) -> Result<Vec<AppRule>, StoreError> {
         let mut stmt = self
             .conn
@@ -161,12 +181,26 @@ impl SettingsStore for SqliteStore {
         Ok(())
     }
 
+    fn remove_app_rule(&mut self, exe: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM app_rule WHERE exe = ?1", params![exe])
+            .map_err(|err| StoreError::Database(err.to_string()))?;
+        Ok(())
+    }
+
     fn add_user_word(&mut self, entry: UserWord) -> Result<(), StoreError> {
         self.conn
             .execute(
                 "INSERT OR IGNORE INTO user_word (word, kind) VALUES (?1, ?2)",
                 params![entry.word, word_kind_to_str(entry.kind)],
             )
+            .map_err(|err| StoreError::Database(err.to_string()))?;
+        Ok(())
+    }
+
+    fn remove_user_word(&mut self, word: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM user_word WHERE word = ?1", params![word])
             .map_err(|err| StoreError::Database(err.to_string()))?;
         Ok(())
     }
@@ -202,6 +236,13 @@ impl SettingsStore for SqliteStore {
         Ok(())
     }
 
+    fn remove_snippet(&mut self, trigger: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM snippet WHERE trigger = ?1", params![trigger])
+            .map_err(|err| StoreError::Database(err.to_string()))?;
+        Ok(())
+    }
+
     fn list_snippets(&self) -> Result<Vec<Snippet>, StoreError> {
         let mut stmt = self
             .conn
@@ -230,6 +271,17 @@ impl SettingsStore for SqliteStore {
             .execute(
                 "INSERT OR IGNORE INTO never_correct (word, app) VALUES (?1, ?2)",
                 params![entry.word, app_key],
+            )
+            .map_err(|err| StoreError::Database(err.to_string()))?;
+        Ok(())
+    }
+
+    fn remove_never_correct(&mut self, word: &str, app: Option<&str>) -> Result<(), StoreError> {
+        let app_key = app.unwrap_or_default();
+        self.conn
+            .execute(
+                "DELETE FROM never_correct WHERE word = ?1 AND app = ?2",
+                params![word, app_key],
             )
             .map_err(|err| StoreError::Database(err.to_string()))?;
         Ok(())
@@ -378,5 +430,90 @@ mod tests {
         }
 
         let _ = fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn sqlite_removals_and_snapshot_export() {
+        let mut store = match SqliteStore::open_in_memory() {
+            Ok(s) => s,
+            Err(err) => panic!("failed to open in-memory sqlite: {err}"),
+        };
+
+        assert!(store
+            .set_setting(String::from("strength"), String::from("gentle"))
+            .is_ok());
+        assert!(store
+            .set_setting(String::from("theme"), String::from("light"))
+            .is_ok());
+        assert!(store
+            .upsert_app_rule(AppRule {
+                exe: String::from("notepad.exe"),
+                mode: AppMode::Autocorrect,
+            })
+            .is_ok());
+        assert!(store
+            .upsert_app_rule(AppRule {
+                exe: String::from("wt.exe"),
+                mode: AppMode::Off,
+            })
+            .is_ok());
+        assert!(store
+            .add_user_word(UserWord {
+                word: String::from("abeg"),
+                kind: WordKind::LocalPack,
+            })
+            .is_ok());
+        assert!(store
+            .add_user_word(UserWord {
+                word: String::from("ligature"),
+                kind: WordKind::Personal,
+            })
+            .is_ok());
+        assert!(store
+            .upsert_snippet(Snippet {
+                trigger: String::from("omw"),
+                body: String::from("On my way!"),
+                allow_vars: false,
+            })
+            .is_ok());
+        assert!(store
+            .add_never_correct(NeverCorrect {
+                word: String::from("wahala"),
+                app: None,
+            })
+            .is_ok());
+        assert!(store
+            .add_never_correct(NeverCorrect {
+                word: String::from("wahala"),
+                app: Some(String::from("notepad.exe")),
+            })
+            .is_ok());
+
+        let snap = match store.export_snapshot() {
+            Ok(s) => s,
+            Err(err) => panic!("export_snapshot failed: {err}"),
+        };
+        assert_eq!(snap.settings.len(), 2);
+        assert_eq!(snap.app_rules.len(), 2);
+        assert_eq!(snap.user_words.len(), 2);
+        assert_eq!(snap.snippets.len(), 1);
+        assert_eq!(snap.never_correct.len(), 2);
+
+        assert!(store.remove_app_rule("wt.exe").is_ok());
+        assert!(store.remove_user_word("abeg").is_ok());
+        assert!(store.remove_snippet("omw").is_ok());
+        assert!(store.remove_never_correct("wahala", None).is_ok());
+
+        let after = match store.export_snapshot() {
+            Ok(s) => s,
+            Err(err) => panic!("export_snapshot after removal failed: {err}"),
+        };
+        assert_eq!(after.app_rules.len(), 1);
+        assert_eq!(after.app_rules[0].exe, "notepad.exe");
+        assert_eq!(after.user_words.len(), 1);
+        assert_eq!(after.user_words[0].word, "ligature");
+        assert!(after.snippets.is_empty());
+        assert_eq!(after.never_correct.len(), 1);
+        assert_eq!(after.never_correct[0].app.as_deref(), Some("notepad.exe"));
     }
 }
