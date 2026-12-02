@@ -1,11 +1,10 @@
-//! Ligature desktop host entry point (Milestone M4 — Context).
-//!
-//! Runs the native Win32 tray, `Ctrl+Alt+P` global pause hotkey, count-only
-//! observer/injector loop, off-hot-path UIA context policy, offline SymSpell
-//! engine, and local SQLite store.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[cfg(windows)]
-mod tray;
+//! Ligature desktop host entry point (Milestone M6 — Release & Packaging).
+//!
+//! Launches the Tauri 2 Settings/Pill desktop shell by default, or runs in
+//! `--tray-only` (native Win32 tray + hook loop without WebView2) or `--smoke`
+//! (headless verification) mode.
 
 use std::collections::HashMap;
 
@@ -91,11 +90,13 @@ fn run_smoke_check() {
     let backend = MockInputBackend::new(editable.snapshot);
     let engine = Engine::new();
     let shared = HookSharedState::new();
+    let ctrl = ke_app::ipc::AppController::in_memory();
+    assert!(!ctrl.get_status().network_activity);
     let ctx = backend.context();
     let rules_count = rules_map.len();
 
     println!(
-        "Ligature M4 smoke ok (mode={:?}, unknown_fallback={:?}, buffered_chars={}, dict_words={}, rules={}, {})",
+        "Ligature M6 smoke ok (mode={:?}, unknown_fallback={:?}, buffered_chars={}, dict_words={}, rules={}, {})",
         ctx.mode,
         unknown.snapshot.mode,
         engine.buffered_chars(),
@@ -113,19 +114,26 @@ fn main() {
     }
 
     let autocorrect = args.iter().any(|arg| arg == "--autocorrect");
-    #[cfg(not(windows))]
-    let _ = autocorrect;
+    let tray_only = args.iter().any(|arg| arg == "--tray-only");
 
-    #[cfg(windows)]
-    {
-        if let Err(err) = tray::run_tray_app(autocorrect) {
-            eprintln!("[ligature] tray initialization failed: {err}");
-            std::process::exit(1);
+    if tray_only {
+        #[cfg(windows)]
+        {
+            if let Err(err) = ke_app::tray::run_tray_app(autocorrect) {
+                eprintln!("[ligature] tray initialization failed: {err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("Ligature --tray-only requires Windows; pass --smoke for non-Windows check.");
+            return;
         }
     }
 
-    #[cfg(not(windows))]
-    {
-        eprintln!("Ligature desktop tray requires Windows; pass --smoke for non-Windows check.");
+    if let Err(err) = ke_app::tauri_shell::run(autocorrect) {
+        eprintln!("[ligature] desktop shell failed: {err}");
+        std::process::exit(1);
     }
 }

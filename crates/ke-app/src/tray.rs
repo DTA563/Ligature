@@ -4,8 +4,7 @@
 //! reasons—never keystrokes, characters, words, or window titles.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,7 +15,9 @@ use ke_input::queue::{HookSharedState, MetricsSnapshot};
 use ke_input::windows::watchdog::WatchdogHealth;
 use ke_input::windows::WindowsInputBackend;
 use ke_input::InputBackend;
-use ke_store::{AppRule, MemoryStore, SettingsStore, SqliteStore};
+use ke_store::{AppRule, SettingsStore};
+
+use crate::ipc::open_local_store;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -38,6 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_SYNC_TRAY: u32 = WM_APP + 2;
+const WM_SHUTDOWN_TRAY: u32 = WM_APP + 3;
 const TRAY_ICON_ID: u32 = 1;
 const HOTKEY_PAUSE_ID: i32 = 1;
 const TIMER_TOOLTIP_ID: usize = 1;
@@ -48,6 +50,14 @@ const MENU_TOGGLE_AUTOCORRECT: usize = 1003;
 const MENU_APP_SET_OFF: usize = 1004;
 const MENU_APP_SET_AUTOCORRECT: usize = 1005;
 const MENU_APP_SET_SUGGEST: usize = 1006;
+const MENU_OPEN_SETTINGS: usize = 1007;
+
+/// Optional host callbacks invoked by the Win32 tray menu.
+#[derive(Default, Clone)]
+pub struct TrayHooks {
+    pub on_open_settings: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_quit: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 const STATE_ACTIVE_OBSERVE: u8 = 0;
 const STATE_ACTIVE_AUTOCORRECT: u8 = 1;
@@ -73,9 +83,11 @@ impl Default for TrayContextInfo {
 
 static TRAY_STATE: AtomicU8 = AtomicU8::new(STATE_PAUSED);
 static AUTOCORRECT_ENABLED: AtomicBool = AtomicBool::new(false);
+static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
 static SHARED_METRICS: std::sync::OnceLock<Arc<HookSharedState>> = std::sync::OnceLock::new();
 static CMD_TX: std::sync::OnceLock<mpsc::Sender<ObserverCommand>> = std::sync::OnceLock::new();
 static TRAY_CTX: std::sync::OnceLock<Mutex<TrayContextInfo>> = std::sync::OnceLock::new();
+static TRAY_HOOKS: std::sync::OnceLock<Mutex<Option<TrayHooks>>> = std::sync::OnceLock::new();
 
 #[derive(Debug, Clone)]
 enum ObserverCommand {
@@ -172,12 +184,54 @@ fn update_tray_tooltip(hwnd: HWND) {
     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
 }
 
+fn has_open_settings_hook() -> bool {
+    TRAY_HOOKS
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .is_some_and(|guard| guard.as_ref().is_some_and(|h| h.on_open_settings.is_some()))
+}
+
+fn invoke_open_settings_hook() {
+    let cb = TRAY_HOOKS
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.as_ref().and_then(|h| h.on_open_settings.clone()));
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
+fn invoke_quit_hook() {
+    let cb = TRAY_HOOKS
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.as_ref().and_then(|h| h.on_quit.clone()));
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
+/// Signals an active Win32 tray loop (e.g. during Tauri shell shutdown) to exit cleanly.
+pub fn request_tray_shutdown() {
+    let hwnd_raw = TRAY_HWND.load(Ordering::Acquire);
+    if hwnd_raw != 0 {
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        // SAFETY: `WM_SHUTDOWN_TRAY` is posted asynchronously to our owned tray HWND.
+        let _ = unsafe { PostMessageW(hwnd, WM_SHUTDOWN_TRAY, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 fn show_context_menu(hwnd: HWND) {
     // SAFETY: Creating and populating a temporary popup menu on the UI thread.
     unsafe {
         let Ok(hmenu) = CreatePopupMenu() else {
             return;
         };
+
+        if has_open_settings_hook() {
+            let _ = AppendMenuW(hmenu, MF_STRING, MENU_OPEN_SETTINGS, w!("Open Settings"));
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
 
         let is_active = matches!(
             TRAY_STATE.load(Ordering::Acquire),
@@ -275,7 +329,9 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_COMMAND => {
             let cmd_id = w_param.0 & 0xFFFF;
-            if cmd_id == MENU_TOGGLE_PAUSE {
+            if cmd_id == MENU_OPEN_SETTINGS {
+                invoke_open_settings_hook();
+            } else if cmd_id == MENU_TOGGLE_PAUSE {
                 send_command(ObserverCommand::TogglePause);
             } else if cmd_id == MENU_TOGGLE_AUTOCORRECT {
                 send_command(ObserverCommand::ToggleAutocorrect);
@@ -295,7 +351,14 @@ unsafe extern "system" fn tray_wnd_proc(
                 send_command(ObserverCommand::Quit);
                 // SAFETY: `hwnd` is our owned message window.
                 let _ = unsafe { DestroyWindow(hwnd) };
+                invoke_quit_hook();
             }
+            LRESULT(0)
+        }
+        WM_SHUTDOWN_TRAY => {
+            send_command(ObserverCommand::Quit);
+            // SAFETY: `hwnd` is our owned message window.
+            let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }
         WM_TIMER | WM_SYNC_TRAY => {
@@ -334,18 +397,6 @@ fn state_label(state: u8) -> &'static str {
 
 fn print_metrics(state: u8, snap: MetricsSnapshot) {
     println!("[ligature] state={} {snap}", state_label(state));
-}
-
-fn open_local_store() -> Box<dyn SettingsStore> {
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        let db_path = PathBuf::from(local_app_data)
-            .join("Ligature")
-            .join("data.db");
-        if let Ok(sqlite) = SqliteStore::open(&db_path) {
-            return Box::new(sqlite);
-        }
-    }
-    Box::new(MemoryStore::new())
 }
 
 fn setting_bool(store: &dyn SettingsStore, key: &str, default: bool) -> bool {
@@ -403,8 +454,18 @@ fn is_self_executable(exe: &str) -> bool {
     matches!(exe, "ke-app.exe" | "ligature.exe")
 }
 
-/// Runs the Windows tray + `Ctrl+Alt+P` hotkey + M4 context-aware engine loop.
+/// Runs the Windows tray + `Ctrl+Alt+P` hotkey + context-aware engine loop without WebView2.
 pub fn run_tray_app(initial_autocorrect: bool) -> Result<(), String> {
+    run_tray_app_with_hooks(initial_autocorrect, TrayHooks::default())
+}
+
+/// Runs the Windows tray + `Ctrl+Alt+P` hotkey + context-aware engine loop with optional host callbacks.
+pub fn run_tray_app_with_hooks(initial_autocorrect: bool, hooks: TrayHooks) -> Result<(), String> {
+    let hooks_lock = TRAY_HOOKS.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = hooks_lock.lock() {
+        *guard = Some(hooks);
+    }
+
     let shared = Arc::new(HookSharedState::new());
     let _ = SHARED_METRICS.set(Arc::clone(&shared));
     let _ = TRAY_CTX.set(Mutex::new(TrayContextInfo::default()));
@@ -493,6 +554,7 @@ pub fn run_tray_app(initial_autocorrect: bool) -> Result<(), String> {
     let _ = unsafe { SetTimer(hwnd, TIMER_TOOLTIP_ID, 1_000, None) };
 
     let hwnd_raw = hwnd.0 as usize;
+    TRAY_HWND.store(hwnd_raw, Ordering::Release);
     let running = Arc::new(AtomicBool::new(true));
     let observer_running = Arc::clone(&running);
 
@@ -638,9 +700,15 @@ pub fn run_tray_app(initial_autocorrect: bool) -> Result<(), String> {
         }
     }
 
+    TRAY_HWND.store(0, Ordering::Release);
     running.store(false, Ordering::Release);
     send_command(ObserverCommand::Quit);
     let _ = observer.join();
+    if let Some(lock) = TRAY_HOOKS.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
     Ok(())
 }
 

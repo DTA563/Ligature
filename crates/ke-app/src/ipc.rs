@@ -5,12 +5,16 @@
 //! configuration, dictionary/snippet rules, aggregate counts, and opt-in
 //! RAM-only Ledger summaries cross this boundary.
 
+use std::path::PathBuf;
+
 use ke_core::{
     AppMode, ContextSnapshot, Engine, EngineConfig, EngineDecision, KeyCode, KeyEvent, Modifiers,
     SnippetDef, Strength, MAX_BUFFER_CHARS,
 };
 use ke_input::policy::normalize_exe_name;
-use ke_store::{AppRule, MemoryStore, NeverCorrect, SettingsStore, Snippet, UserWord, WordKind};
+use ke_store::{
+    AppRule, MemoryStore, NeverCorrect, SettingsStore, Snippet, SqliteStore, UserWord, WordKind,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::ledger::{zeroize_string, Ledger, LedgerEntry, LedgerKind};
@@ -307,7 +311,7 @@ pub struct TestFieldResultDto {
 
 /// Stateful host controller backing all Ligature Tauri IPC commands.
 pub struct AppController {
-    store: Box<dyn SettingsStore>,
+    store: Box<dyn SettingsStore + Send>,
     engine: Engine,
     ledger: Ledger,
     options: EngineOptionsDto,
@@ -325,9 +329,23 @@ impl Drop for AppController {
     }
 }
 
+/// Opens the local `%LOCALAPPDATA%\Ligature\data.db` store, falling back to RAM-only storage.
+#[must_use]
+pub fn open_local_store() -> Box<dyn SettingsStore + Send> {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let db_path = PathBuf::from(local_app_data)
+            .join("Ligature")
+            .join("data.db");
+        if let Ok(sqlite) = SqliteStore::open(&db_path) {
+            return Box::new(sqlite);
+        }
+    }
+    Box::new(MemoryStore::new())
+}
+
 impl AppController {
     /// Creates an [`AppController`] backed by `store`, loading persisted options and dictionary overrides.
-    pub fn new(store: Box<dyn SettingsStore>) -> Self {
+    pub fn new(store: Box<dyn SettingsStore + Send>) -> Self {
         let options = load_options_from_store(store.as_ref());
         let enabled = setting_bool(store.as_ref(), "engine_enabled", true);
         let engine = build_engine(store.as_ref(), &options);

@@ -40,6 +40,21 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi"]
+    "targets": ["nsis", "msi"],
+    "publisher": "David Abe",
+    "copyright": "Copyright (c) 2026 David Abe. Dual-licensed under MIT OR Apache-2.0.",
+    "shortDescription": "Offline typing assistant (keyboard hook)",
+    "longDescription": "100% offline, open-source Windows typing assistant with Nigerian English, Nigerian Pidgin, local snippets, and fail-closed privacy controls.",
+    "homepage": "https://github.com/DTA563/Ligature",
+    "license": "MIT OR Apache-2.0",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      },
+      "webviewInstallMode": {
+        "type": "skip"
+      }
+    }
   }
 }
