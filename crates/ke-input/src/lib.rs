@@ -6,6 +6,7 @@
 //! and off-hot-path UI Automation context thread.
 
 pub mod inject;
+pub mod policy;
 pub mod queue;
 
 #[cfg(windows)]

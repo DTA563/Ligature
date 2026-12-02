@@ -1,34 +1,39 @@
-//! Windows `InputBackend` implementation for Milestones M1 (Observe) and M2 (Inject).
+//! Windows `InputBackend` implementation covering Observe (M1), Inject (M2), and Context (M4).
 
+pub mod context;
 pub mod hook;
 pub mod inject;
 pub mod translate;
 pub mod watchdog;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ke_core::{AppMode, ContextSnapshot, EditPlan, KeyCode, KeyEvent, Modifiers};
-use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
+use crate::policy::{self, RawContextSignals, ResolvedContext};
 use crate::queue::{HookSharedState, MetricsSnapshot};
 use crate::{InputBackend, InputError};
 
+use self::context::ContextMonitor;
 use self::hook::HookHandle;
 use self::translate::translate_raw_event;
 use self::watchdog::{Watchdog, WatchdogHealth};
 
-/// Windows keyboard backend (`WH_KEYBOARD_LL` + `ToUnicodeEx` + atomic `SendInput`).
+/// Windows keyboard backend (`WH_KEYBOARD_LL` + `ToUnicodeEx` + atomic `SendInput` + UIA context).
 #[derive(Debug)]
 pub struct WindowsInputBackend {
     shared: Arc<HookSharedState>,
     hook: Option<HookHandle>,
+    context_monitor: Option<ContextMonitor>,
     watchdog: Watchdog,
     last_hwnd: isize,
+    last_focus_hwnd: isize,
     last_dispatched_seq: u64,
     unreliable_hwnds: HashSet<isize>,
+    app_rules: HashMap<String, AppMode>,
     autocorrect_enabled: bool,
 }
 
@@ -42,10 +47,13 @@ impl WindowsInputBackend {
         Self {
             shared,
             hook: None,
+            context_monitor: None,
             watchdog: Watchdog::default(),
             last_hwnd: foreground_hwnd_raw(),
+            last_focus_hwnd: 0,
             last_dispatched_seq: 0,
             unreliable_hwnds: HashSet::new(),
+            app_rules: HashMap::new(),
             autocorrect_enabled: false,
         }
     }
@@ -61,24 +69,94 @@ impl WindowsInputBackend {
         self.autocorrect_enabled
     }
 
-    /// Starts the `WH_KEYBOARD_LL` thread and begins observing keystrokes.
+    /// Replaces the in-memory per-app mode rules, normalizing executable names.
+    pub fn set_app_rules(&mut self, rules: HashMap<String, AppMode>) {
+        self.app_rules = rules
+            .into_iter()
+            .filter_map(|(exe, mode)| policy::normalize_exe_name(&exe).map(|norm| (norm, mode)))
+            .collect();
+    }
+
+    /// Inserts or updates a single normalized per-app mode rule.
+    pub fn set_app_rule(&mut self, exe: String, mode: AppMode) {
+        if let Some(norm) = policy::normalize_exe_name(&exe) {
+            self.app_rules.insert(norm, mode);
+        }
+    }
+
+    /// Removes a per-app mode rule by executable name.
+    pub fn remove_app_rule(&mut self, exe: &str) {
+        if let Some(norm) = policy::normalize_exe_name(exe) {
+            self.app_rules.remove(&norm);
+        }
+    }
+
+    /// Resolves the current off-hot-path foreground probe + per-app rules into a context decision.
+    #[must_use]
+    pub fn resolved_context(&self) -> ResolvedContext {
+        let probe = self
+            .context_monitor
+            .as_ref()
+            .map(ContextMonitor::snapshot)
+            .unwrap_or_default();
+
+        let signals = RawContextSignals {
+            is_unreliable: self.unreliable_hwnds.contains(&self.last_hwnd),
+            autocorrect_enabled: self.autocorrect_enabled,
+            ..probe.signals
+        };
+
+        policy::resolve_context(&signals, &self.app_rules)
+    }
+
+    /// Starts the off-hot-path UIA context monitor and the `WH_KEYBOARD_LL` hook thread.
     pub fn start_observing(&mut self) -> Result<(), InputError> {
         if self.hook.is_some() {
             return Ok(());
         }
         self.shared.reset_for_start(0);
-        self.last_hwnd = foreground_hwnd_raw();
-        self.last_dispatched_seq = self.shared.latest_seq();
         clear_pending_mouse_click();
-        let handle = HookHandle::start(Arc::clone(&self.shared))?;
-        self.hook = Some(handle);
-        Ok(())
+
+        if self.context_monitor.is_none() {
+            // Keep fail-closed (`ElementKind::Unknown`) if context thread fails to initialize.
+            self.context_monitor = ContextMonitor::start().ok();
+        }
+
+        if let Some(monitor) = self.context_monitor.as_ref() {
+            let snap = monitor.snapshot();
+            self.last_hwnd = if snap.fg_hwnd != 0 {
+                snap.fg_hwnd
+            } else {
+                foreground_hwnd_raw()
+            };
+            self.last_focus_hwnd = snap.focus_hwnd;
+        } else {
+            self.last_hwnd = foreground_hwnd_raw();
+            self.last_focus_hwnd = 0;
+        }
+
+        self.last_dispatched_seq = self.shared.latest_seq();
+        match HookHandle::start(Arc::clone(&self.shared)) {
+            Ok(handle) => {
+                self.hook = Some(handle);
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(monitor) = self.context_monitor.take() {
+                    monitor.stop();
+                }
+                Err(err)
+            }
+        }
     }
 
-    /// Unhooks `WH_KEYBOARD_LL` and joins the hook thread.
+    /// Unhooks `WH_KEYBOARD_LL`, stops the context monitor, and joins worker threads.
     pub fn stop_observing(&mut self) {
         if let Some(handle) = self.hook.take() {
             handle.stop();
+        }
+        if let Some(monitor) = self.context_monitor.take() {
+            monitor.stop();
         }
     }
 
@@ -108,11 +186,28 @@ impl WindowsInputBackend {
     }
 }
 
+impl Drop for WindowsInputBackend {
+    fn drop(&mut self) {
+        self.stop_observing();
+    }
+}
+
 impl InputBackend for WindowsInputBackend {
     fn next_event(&mut self) -> Option<KeyEvent> {
         let current_hwnd = foreground_hwnd_raw();
-        if current_hwnd != self.last_hwnd {
+        let current_focus = self
+            .context_monitor
+            .as_ref()
+            .map(|monitor| monitor.snapshot().focus_hwnd)
+            .unwrap_or(0);
+
+        let fg_changed = current_hwnd != self.last_hwnd;
+        let focus_changed = current_focus != 0 && current_focus != self.last_focus_hwnd;
+        if fg_changed || focus_changed {
             self.last_hwnd = current_hwnd;
+            if current_focus != 0 || fg_changed {
+                self.last_focus_hwnd = current_focus;
+            }
             return Some(KeyEvent {
                 key: KeyCode::FocusLost,
                 modifiers: Modifiers::default(),
@@ -142,6 +237,13 @@ impl InputBackend for WindowsInputBackend {
             return Err(InputError::BackendUnavailable(String::from(
                 "fail-open active",
             )));
+        }
+
+        let resolved = self.resolved_context();
+        if resolved.snapshot.is_blocked() || !matches!(resolved.snapshot.mode, AppMode::Autocorrect)
+        {
+            self.shared.record_stale_aborted();
+            return Err(InputError::FocusChanged);
         }
 
         let latest = self.shared.latest_seq();
@@ -176,22 +278,7 @@ impl InputBackend for WindowsInputBackend {
     }
 
     fn context(&self) -> ContextSnapshot {
-        let mode = if is_console_window(self.last_hwnd) {
-            AppMode::Off
-        } else if self.unreliable_hwnds.contains(&self.last_hwnd) || !self.autocorrect_enabled {
-            AppMode::SuggestOnly
-        } else {
-            AppMode::Autocorrect
-        };
-
-        ContextSnapshot {
-            // Opaque handle identifier only — never read or store window titles.
-            app_id: format!("hwnd:{:#x}", self.last_hwnd),
-            is_password: false,
-            is_elevated: false,
-            is_ime_composing: false,
-            mode,
-        }
+        self.resolved_context().snapshot
     }
 }
 
@@ -207,23 +294,4 @@ fn clear_pending_mouse_click() {
 fn poll_mouse_click() -> bool {
     // SAFETY: `GetAsyncKeyState` is thread-safe; bit 0 indicates a click since the previous poll.
     (unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } & 1) != 0
-}
-
-fn is_console_window(hwnd_raw: isize) -> bool {
-    if hwnd_raw == 0 {
-        return false;
-    }
-    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-    let mut class_buf = [0_u16; 64];
-    // SAFETY: `class_buf` is a writable UTF-16 buffer for `GetClassNameW`.
-    let len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
-    if len <= 0 {
-        return false;
-    }
-    let slice_len = usize::try_from(len).unwrap_or(0).min(class_buf.len());
-    let class_name = String::from_utf16_lossy(&class_buf[..slice_len]);
-    matches!(
-        class_name.as_str(),
-        "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS"
-    )
 }

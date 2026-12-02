@@ -116,6 +116,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "compat-harness"
+version = "0.1.0"
+dependencies = [
+ "ke-core",
+ "ke-input",
+ "windows",
+]
+
+[[package]]
 name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
