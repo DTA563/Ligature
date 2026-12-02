@@ -1,12 +1,16 @@
-//! Ligature desktop host entry point (Milestone M3 — Brain).
+//! Ligature desktop host entry point (Milestone M4 — Context).
 //!
 //! Runs the native Win32 tray, `Ctrl+Alt+P` global pause hotkey, count-only
-//! observer/injector loop, offline SymSpell engine, and local SQLite store.
+//! observer/injector loop, off-hot-path UIA context policy, offline SymSpell
+//! engine, and local SQLite store.
 
 #[cfg(windows)]
 mod tray;
 
-use ke_core::{AppMode, ContextSnapshot, Engine};
+use std::collections::HashMap;
+
+use ke_core::{AppMode, Engine};
+use ke_input::policy::{resolve_context, ElementKind, PauseReason, RawContextSignals};
 use ke_input::queue::HookSharedState;
 use ke_input::{InputBackend, MockInputBackend};
 use ke_store::{AppRule, MemoryStore, SettingsStore};
@@ -19,15 +23,81 @@ fn run_smoke_check() {
         mode: AppMode::Off,
     });
 
-    let backend = MockInputBackend::new(ContextSnapshot::default());
+    let rules_map: HashMap<String, AppMode> = store
+        .list_app_rules()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.exe, r.mode))
+        .collect();
+
+    let pw = resolve_context(
+        &RawContextSignals {
+            exe_name: Some(String::from("notepad.exe")),
+            is_password: true,
+            element_kind: ElementKind::Editable,
+            autocorrect_enabled: true,
+            ..RawContextSignals::default()
+        },
+        &rules_map,
+    );
+    assert_eq!(pw.pause_reason, Some(PauseReason::PasswordField));
+    assert_eq!(pw.snapshot.mode, AppMode::Off);
+
+    let elev = resolve_context(
+        &RawContextSignals {
+            exe_name: Some(String::from("notepad.exe")),
+            is_elevated: true,
+            element_kind: ElementKind::Editable,
+            autocorrect_enabled: true,
+            ..RawContextSignals::default()
+        },
+        &rules_map,
+    );
+    assert_eq!(elev.pause_reason, Some(PauseReason::ElevatedWindow));
+
+    let denied = resolve_context(
+        &RawContextSignals {
+            exe_name: Some(String::from("code.exe")),
+            element_kind: ElementKind::Editable,
+            autocorrect_enabled: true,
+            ..RawContextSignals::default()
+        },
+        &rules_map,
+    );
+    assert_eq!(denied.pause_reason, Some(PauseReason::DeniedApp));
+
+    let unknown = resolve_context(
+        &RawContextSignals {
+            exe_name: Some(String::from("notepad.exe")),
+            element_kind: ElementKind::Unknown,
+            autocorrect_enabled: true,
+            ..RawContextSignals::default()
+        },
+        &rules_map,
+    );
+    assert_eq!(unknown.snapshot.mode, AppMode::SuggestOnly);
+
+    let editable = resolve_context(
+        &RawContextSignals {
+            exe_name: Some(String::from("notepad.exe")),
+            element_kind: ElementKind::Editable,
+            autocorrect_enabled: true,
+            ..RawContextSignals::default()
+        },
+        &rules_map,
+    );
+    assert_eq!(editable.snapshot.mode, AppMode::Autocorrect);
+
+    let backend = MockInputBackend::new(editable.snapshot);
     let engine = Engine::new();
     let shared = HookSharedState::new();
     let ctx = backend.context();
-    let rules_count = store.list_app_rules().map(|r| r.len()).unwrap_or(0);
+    let rules_count = rules_map.len();
 
     println!(
-        "Ligature M3 smoke ok (mode={:?}, buffered_chars={}, dict_words={}, rules={}, {})",
+        "Ligature M4 smoke ok (mode={:?}, unknown_fallback={:?}, buffered_chars={}, dict_words={}, rules={}, {})",
         ctx.mode,
+        unknown.snapshot.mode,
         engine.buffered_chars(),
         engine.dictionary_word_count(),
         rules_count,

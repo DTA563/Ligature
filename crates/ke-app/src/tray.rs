@@ -1,21 +1,23 @@
-//! Native Win32 tray icon, `Ctrl+Alt+P` global pause hotkey, and M2 inject loop.
+//! Native Win32 tray icon, `Ctrl+Alt+P` global pause hotkey, and M4 context-aware loop.
 //!
-//! Logs and displays **only** aggregate counts and callback latency metrics—never
-//! keystrokes, characters, words, or window titles.
+//! Logs and displays **only** aggregate counts, executable basenames, and pause
+//! reasons—never keystrokes, characters, words, or window titles.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ke_core::{Engine, EngineConfig, EngineDecision, SnippetDef, Strength};
+use ke_core::{AppMode, Engine, EngineConfig, EngineDecision, SnippetDef, Strength};
+use ke_input::policy::PauseReason;
 use ke_input::queue::{HookSharedState, MetricsSnapshot};
 use ke_input::windows::watchdog::WatchdogHealth;
 use ke_input::windows::WindowsInputBackend;
 use ke_input::InputBackend;
-use ke_store::{MemoryStore, SettingsStore, SqliteStore};
-use windows::core::w;
+use ke_store::{AppRule, MemoryStore, SettingsStore, SqliteStore};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -29,9 +31,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadIconW, PostMessageW,
     PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, TrackPopupMenu,
-    TranslateMessage, HMENU, IDI_APPLICATION, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    TranslateMessage, HMENU, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -43,21 +45,43 @@ const TIMER_TOOLTIP_ID: usize = 1;
 const MENU_TOGGLE_PAUSE: usize = 1001;
 const MENU_QUIT: usize = 1002;
 const MENU_TOGGLE_AUTOCORRECT: usize = 1003;
+const MENU_APP_SET_OFF: usize = 1004;
+const MENU_APP_SET_AUTOCORRECT: usize = 1005;
+const MENU_APP_SET_SUGGEST: usize = 1006;
 
 const STATE_ACTIVE_OBSERVE: u8 = 0;
 const STATE_ACTIVE_AUTOCORRECT: u8 = 1;
 const STATE_PAUSED: u8 = 2;
 const STATE_FAIL_OPEN: u8 = 3;
 
+#[derive(Debug, Clone)]
+struct TrayContextInfo {
+    last_external_exe: Option<String>,
+    last_external_mode: AppMode,
+    pause_reason: Option<PauseReason>,
+}
+
+impl Default for TrayContextInfo {
+    fn default() -> Self {
+        Self {
+            last_external_exe: None,
+            last_external_mode: AppMode::SuggestOnly,
+            pause_reason: None,
+        }
+    }
+}
+
 static TRAY_STATE: AtomicU8 = AtomicU8::new(STATE_PAUSED);
 static AUTOCORRECT_ENABLED: AtomicBool = AtomicBool::new(false);
 static SHARED_METRICS: std::sync::OnceLock<Arc<HookSharedState>> = std::sync::OnceLock::new();
 static CMD_TX: std::sync::OnceLock<mpsc::Sender<ObserverCommand>> = std::sync::OnceLock::new();
+static TRAY_CTX: std::sync::OnceLock<Mutex<TrayContextInfo>> = std::sync::OnceLock::new();
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum ObserverCommand {
     TogglePause,
     ToggleAutocorrect,
+    SetAppRule { exe: String, mode: AppMode },
     Quit,
 }
 
@@ -94,13 +118,35 @@ fn encode_tooltip(text: &str) -> [u16; 128] {
     buf
 }
 
-fn build_tooltip_text(state: u8, snap: MetricsSnapshot) -> String {
+fn to_wide_null(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn current_tray_context() -> TrayContextInfo {
+    TRAY_CTX
+        .get()
+        .and_then(|lock| lock.lock().ok().map(|guard| guard.clone()))
+        .unwrap_or_default()
+}
+
+fn build_tooltip_text(
+    state: u8,
+    pause_reason: Option<PauseReason>,
+    snap: MetricsSnapshot,
+) -> String {
     match state {
-        STATE_ACTIVE_AUTOCORRECT => {
-            format!("Ligature — Autocorrect ({} fixes)", snap.fixes_applied)
-        }
-        STATE_ACTIVE_OBSERVE => format!("Ligature — Observe ({} keys)", snap.observed),
         STATE_FAIL_OPEN => String::from("Ligature — Paused (Fail-Open)"),
+        STATE_PAUSED => String::from("Ligature — Paused (Ctrl+Alt+P)"),
+        STATE_ACTIVE_AUTOCORRECT | STATE_ACTIVE_OBSERVE => {
+            if let Some(reason) = pause_reason {
+                return format!("Ligature — Paused ({})", reason.label());
+            }
+            if state == STATE_ACTIVE_AUTOCORRECT {
+                format!("Ligature — Autocorrect ({} fixes)", snap.fixes_applied)
+            } else {
+                format!("Ligature — Observe ({} keys)", snap.observed)
+            }
+        }
         _ => String::from("Ligature — Paused (Ctrl+Alt+P)"),
     }
 }
@@ -111,13 +157,14 @@ fn update_tray_tooltip(hwnd: HWND) {
         .get()
         .map(|s| s.snapshot())
         .unwrap_or_default();
+    let ctx_info = current_tray_context();
 
     let nid = NOTIFYICONDATAW {
         cbSize: u32::try_from(std::mem::size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
         hWnd: hwnd,
         uID: TRAY_ICON_ID,
         uFlags: NIF_TIP,
-        szTip: encode_tooltip(&build_tooltip_text(state, snap)),
+        szTip: encode_tooltip(&build_tooltip_text(state, ctx_info.pause_reason, snap)),
         ..Default::default()
     };
 
@@ -145,11 +192,40 @@ fn show_context_menu(hwnd: HWND) {
         let autocorrect_label = if AUTOCORRECT_ENABLED.load(Ordering::Acquire) {
             w!("Disable Autocorrect (Observe Only)")
         } else {
-            w!("Enable Autocorrect (M2)")
+            w!("Enable Autocorrect")
         };
 
         let _ = AppendMenuW(hmenu, MF_STRING, MENU_TOGGLE_PAUSE, toggle_label);
         let _ = AppendMenuW(hmenu, MF_STRING, MENU_TOGGLE_AUTOCORRECT, autocorrect_label);
+
+        let ctx_info = current_tray_context();
+        if let Some(exe) = ctx_info.last_external_exe.as_deref() {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            if ctx_info.last_external_mode != AppMode::Off {
+                let off_w = to_wide_null(&format!("Turn off for {exe}"));
+                let _ = AppendMenuW(hmenu, MF_STRING, MENU_APP_SET_OFF, PCWSTR(off_w.as_ptr()));
+            }
+            if ctx_info.last_external_mode != AppMode::SuggestOnly {
+                let suggest_w = to_wide_null(&format!("Suggest-only for {exe}"));
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    MENU_APP_SET_SUGGEST,
+                    PCWSTR(suggest_w.as_ptr()),
+                );
+            }
+            if ctx_info.last_external_mode != AppMode::Autocorrect {
+                let auto_w = to_wide_null(&format!("Enable Autocorrect for {exe}"));
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    MENU_APP_SET_AUTOCORRECT,
+                    PCWSTR(auto_w.as_ptr()),
+                );
+            }
+        }
+
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(hmenu, MF_STRING, MENU_QUIT, w!("Quit"));
 
         let mut pt = POINT::default();
@@ -203,6 +279,18 @@ unsafe extern "system" fn tray_wnd_proc(
                 send_command(ObserverCommand::TogglePause);
             } else if cmd_id == MENU_TOGGLE_AUTOCORRECT {
                 send_command(ObserverCommand::ToggleAutocorrect);
+            } else if matches!(
+                cmd_id,
+                MENU_APP_SET_OFF | MENU_APP_SET_SUGGEST | MENU_APP_SET_AUTOCORRECT
+            ) {
+                if let Some(exe) = current_tray_context().last_external_exe {
+                    let mode = match cmd_id {
+                        MENU_APP_SET_OFF => AppMode::Off,
+                        MENU_APP_SET_SUGGEST => AppMode::SuggestOnly,
+                        _ => AppMode::Autocorrect,
+                    };
+                    send_command(ObserverCommand::SetAppRule { exe, mode });
+                }
             } else if cmd_id == MENU_QUIT {
                 send_command(ObserverCommand::Quit);
                 // SAFETY: `hwnd` is our owned message window.
@@ -302,10 +390,24 @@ fn build_engine_from_store(store: &dyn SettingsStore) -> Engine {
     engine
 }
 
-/// Runs the Windows tray + `Ctrl+Alt+P` hotkey + M2/M3 observe/inject engine loop.
+fn load_app_rules_map(store: &dyn SettingsStore) -> HashMap<String, AppMode> {
+    store
+        .list_app_rules()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|rule| (rule.exe, rule.mode))
+        .collect()
+}
+
+fn is_self_executable(exe: &str) -> bool {
+    matches!(exe, "ke-app.exe" | "ligature.exe")
+}
+
+/// Runs the Windows tray + `Ctrl+Alt+P` hotkey + M4 context-aware engine loop.
 pub fn run_tray_app(initial_autocorrect: bool) -> Result<(), String> {
     let shared = Arc::new(HookSharedState::new());
     let _ = SHARED_METRICS.set(Arc::clone(&shared));
+    let _ = TRAY_CTX.set(Mutex::new(TrayContextInfo::default()));
     AUTOCORRECT_ENABLED.store(initial_autocorrect, Ordering::Release);
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<ObserverCommand>();
@@ -397,13 +499,15 @@ pub fn run_tray_app(initial_autocorrect: bool) -> Result<(), String> {
     let observer = thread::Builder::new()
         .name(String::from("ligature-observer"))
         .spawn(move || {
-            let store = open_local_store();
+            let mut store = open_local_store();
             let mut backend = WindowsInputBackend::new(Arc::clone(&shared));
             backend.set_autocorrect_enabled(initial_autocorrect);
+            backend.set_app_rules(load_app_rules_map(store.as_ref()));
             let mut engine = build_engine_from_store(store.as_ref());
             let mut last_logged = shared.snapshot();
             let mut last_log_time = Instant::now();
             let mut last_activity = Instant::now();
+            let mut last_pause_reason = None;
             let mut watchdog_ticks = 0_u32;
 
             if backend.start_observing().is_ok() {
@@ -445,6 +549,14 @@ pub fn run_tray_app(initial_autocorrect: bool) -> Result<(), String> {
                             print_metrics(TRAY_STATE.load(Ordering::Acquire), backend.metrics());
                             notify_tray(hwnd_raw);
                         }
+                        ObserverCommand::SetAppRule { exe, mode } => {
+                            let _ = store.upsert_app_rule(AppRule {
+                                exe: exe.clone(),
+                                mode,
+                            });
+                            backend.set_app_rule(exe, mode);
+                            notify_tray(hwnd_raw);
+                        }
                         ObserverCommand::Quit => {
                             observer_running.store(false, Ordering::Release);
                             break;
@@ -463,6 +575,23 @@ pub fn run_tray_app(initial_autocorrect: bool) -> Result<(), String> {
                         if let EngineDecision::Replace(plan) = engine.process_event(&ev, &ctx) {
                             let _ = backend.inject(&plan);
                         }
+                    }
+
+                    let resolved = backend.resolved_context();
+                    if let Some(lock) = TRAY_CTX.get() {
+                        if let Ok(mut guard) = lock.lock() {
+                            guard.pause_reason = resolved.pause_reason;
+                            if let Some(exe) = resolved.exe_name {
+                                if !is_self_executable(&exe) {
+                                    guard.last_external_exe = Some(exe);
+                                    guard.last_external_mode = resolved.snapshot.mode;
+                                }
+                            }
+                        }
+                    }
+                    if resolved.pause_reason != last_pause_reason {
+                        last_pause_reason = resolved.pause_reason;
+                        notify_tray(hwnd_raw);
                     }
 
                     if engine.buffered_chars() > 0
@@ -526,7 +655,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tooltip_contains_counts_only() {
+    fn tooltip_contains_counts_and_pause_reason_only() {
         let snap = MetricsSnapshot {
             observed: 128,
             injected_skipped: 2,
@@ -539,19 +668,47 @@ mod tests {
             fail_open: false,
         };
         assert_eq!(
-            build_tooltip_text(STATE_ACTIVE_OBSERVE, snap),
+            build_tooltip_text(STATE_ACTIVE_OBSERVE, None, snap),
             "Ligature — Observe (128 keys)"
         );
         assert_eq!(
-            build_tooltip_text(STATE_ACTIVE_AUTOCORRECT, snap),
+            build_tooltip_text(STATE_ACTIVE_AUTOCORRECT, None, snap),
             "Ligature — Autocorrect (7 fixes)"
         );
         assert_eq!(
-            build_tooltip_text(STATE_PAUSED, snap),
+            build_tooltip_text(
+                STATE_ACTIVE_AUTOCORRECT,
+                Some(PauseReason::PasswordField),
+                snap
+            ),
+            "Ligature — Paused (Password field)"
+        );
+        assert_eq!(
+            build_tooltip_text(
+                STATE_ACTIVE_AUTOCORRECT,
+                Some(PauseReason::ElevatedWindow),
+                snap
+            ),
+            "Ligature — Paused (Elevated window)"
+        );
+        assert_eq!(
+            build_tooltip_text(STATE_ACTIVE_AUTOCORRECT, Some(PauseReason::ActiveIme), snap),
+            "Ligature — Paused (IME active)"
+        );
+        assert_eq!(
+            build_tooltip_text(
+                STATE_ACTIVE_AUTOCORRECT,
+                Some(PauseReason::FullscreenApp),
+                snap
+            ),
+            "Ligature — Paused (Fullscreen)"
+        );
+        assert_eq!(
+            build_tooltip_text(STATE_PAUSED, Some(PauseReason::ElevatedWindow), snap),
             "Ligature — Paused (Ctrl+Alt+P)"
         );
         assert_eq!(
-            build_tooltip_text(STATE_FAIL_OPEN, snap),
+            build_tooltip_text(STATE_FAIL_OPEN, None, snap),
             "Ligature — Paused (Fail-Open)"
         );
     }
