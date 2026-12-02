@@ -5,6 +5,7 @@ members = [
     "crates/ke-input",
     "crates/ke-store",
     "crates/ke-app",
+    "tools/compat-harness",
     "tools/typesim",
 ]
 

@@ -25,6 +25,8 @@ jobs:
         run: cargo test --workspace
       - name: TypeSim replay
         run: cargo run -p typesim
+      - name: Compat harness self-test
+        run: cargo run -p compat-harness -- --self-test
       - name: Banned network crates check
         shell: pwsh
         run: |
