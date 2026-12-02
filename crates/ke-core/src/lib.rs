@@ -5,13 +5,19 @@
 //! [`MAX_BUFFER_CHARS`] (32) characters and are explicitly zeroised on clear
 //! and drop.
 
-use std::collections::BTreeSet;
+pub mod rules;
+pub mod symspell;
+
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{compiler_fence, Ordering};
+use std::sync::Arc;
+
+pub use symspell::Strength;
 
 /// Maximum number of Unicode scalar values held in the active word buffer.
 pub const MAX_BUFFER_CHARS: usize = 32;
 
-/// Logical key event passed from an [`InputBackend`](crate) into [`Engine`].
+/// Logical key event passed from an input backend into [`Engine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyCode {
     /// A translated printable Unicode character.
@@ -115,6 +121,40 @@ pub enum EngineDecision {
     Suggest(String),
 }
 
+/// User-defined snippet definition synced from `ke-store`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnippetDef {
+    pub trigger: String,
+    pub body: String,
+    pub allow_vars: bool,
+}
+
+/// Configuration knobs for [`Engine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineConfig {
+    pub strength: Strength,
+    pub enable_en_ng: bool,
+    pub enable_pcm: bool,
+    pub sentence_capitalisation: bool,
+    pub capslock_fix: bool,
+    pub double_space_period: bool,
+    pub diacritics_helper: bool,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            strength: Strength::Standard,
+            enable_en_ng: true,
+            enable_pcm: true,
+            sentence_capitalisation: true,
+            capslock_fix: true,
+            double_space_period: false,
+            diacritics_helper: false,
+        }
+    }
+}
+
 /// Fixed-capacity RAM-only word buffer that zeroises its slots on clear and drop.
 #[derive(Debug)]
 pub struct WordBuffer {
@@ -213,28 +253,62 @@ struct LastFix {
     app_id: String,
 }
 
-/// Pure-Rust decision engine tracking the active word buffer and recent fix undo state.
-#[derive(Debug, Default)]
+/// Pure-Rust decision engine tracking the active word buffer, dictionary,
+/// snippets, casing rules, and Backspace undo learning.
+#[derive(Debug)]
 pub struct Engine {
     buffer: WordBuffer,
     last_fix: Option<LastFix>,
     session_never_correct: BTreeSet<(String, String)>,
+    config_never_correct: BTreeSet<(Option<String>, String)>,
+    personal_words: HashSet<String>,
+    snippets: HashMap<String, SnippetDef>,
+    dictionary: Arc<symspell::SymSpell>,
+    config: EngineConfig,
+    at_sentence_start: bool,
+    pending_sentence_end: bool,
+    in_inline_compound: bool,
+    last_was_word_space: bool,
+    date_str: String,
+    time_str: String,
+    clipboard_text: Option<String>,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Engine {
-    /// Creates a new [`Engine`] instance.
+    /// Creates a new [`Engine`] with default configuration and embedded packs.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
+        Self::with_config(EngineConfig::default())
+    }
+
+    /// Creates a new [`Engine`] with explicit [`EngineConfig`].
+    #[must_use]
+    pub fn with_config(config: EngineConfig) -> Self {
+        let dictionary =
+            symspell::shared_default_dictionary(config.enable_en_ng, config.enable_pcm);
         Self {
             buffer: WordBuffer::new(),
             last_fix: None,
             session_never_correct: BTreeSet::new(),
+            config_never_correct: BTreeSet::new(),
+            personal_words: HashSet::new(),
+            snippets: HashMap::new(),
+            dictionary,
+            config,
+            at_sentence_start: false,
+            pending_sentence_end: false,
+            in_inline_compound: false,
+            last_was_word_space: false,
+            date_str: String::from("1970-01-01"),
+            time_str: String::from("00:00"),
+            clipboard_text: None,
         }
-    }
-
-    /// Clears all session-learned "never correct" overrides.
-    pub fn clear_session_learning(&mut self) {
-        self.session_never_correct.clear();
     }
 
     /// Returns the number of characters currently held in memory.
@@ -243,31 +317,104 @@ impl Engine {
         self.buffer.len()
     }
 
+    /// Returns the number of unique words in the loaded SymSpell dictionary.
+    #[must_use]
+    pub fn dictionary_word_count(&self) -> usize {
+        self.dictionary.word_count()
+    }
+
+    /// Adds a word to the personal dictionary so it is preserved and suggested.
+    pub fn add_personal_word(&mut self, word: &str) {
+        let lower = word.trim().to_lowercase();
+        if !lower.is_empty() {
+            self.personal_words.insert(lower.clone());
+            Arc::make_mut(&mut self.dictionary).insert_word(&lower, 1_000_000);
+        }
+    }
+
+    /// Registers a persisted "never correct" word globally (`None`) or per-app.
+    pub fn add_never_correct(&mut self, app_id: Option<&str>, word: &str) {
+        let lower = word.trim().to_lowercase();
+        if !lower.is_empty() {
+            self.config_never_correct
+                .insert((app_id.map(str::to_string), lower));
+        }
+    }
+
+    /// Registers or updates a snippet trigger.
+    pub fn upsert_snippet(&mut self, snippet: SnippetDef) {
+        if !snippet.trigger.is_empty() {
+            self.snippets.insert(snippet.trigger.clone(), snippet);
+        }
+    }
+
+    /// Sets formatted date/time strings supplied by the host for `{date}`/`{time}` snippets.
+    pub fn set_clock_context(&mut self, date: String, time: String) {
+        self.date_str = date;
+        self.time_str = time;
+    }
+
+    /// Sets optional clipboard text supplied by the host for explicit `{clipboard}` snippets.
+    pub fn set_clipboard_for_trigger(&mut self, text: Option<String>) {
+        self.clipboard_text = text;
+    }
+
+    /// Clears and zeroises transient word buffer state after an idle timeout (5 s).
+    pub fn on_idle_timeout(&mut self) {
+        self.buffer.clear();
+        self.last_fix = None;
+        self.last_was_word_space = false;
+    }
+
+    /// Clears all session-learned "never correct" overrides.
+    pub fn clear_session_learning(&mut self) {
+        self.session_never_correct.clear();
+    }
+
     /// Processes a key event under the given [`ContextSnapshot`].
     pub fn process_event(&mut self, event: &KeyEvent, ctx: &ContextSnapshot) -> EngineDecision {
         if ctx.is_blocked() {
-            self.buffer.clear();
-            self.last_fix = None;
+            self.reset_all_transient();
             return EngineDecision::NoOp;
         }
 
         if event.modifiers.any_shortcut() {
             self.buffer.clear();
             self.last_fix = None;
+            self.last_was_word_space = false;
             return EngineDecision::NoOp;
         }
 
         match event.key {
-            KeyCode::FocusLost
-            | KeyCode::Enter
-            | KeyCode::Escape
-            | KeyCode::Tab
-            | KeyCode::Navigation => {
-                self.buffer.clear();
-                self.last_fix = None;
+            KeyCode::FocusLost => {
+                self.reset_all_transient();
                 EngineDecision::NoOp
             }
+            KeyCode::Escape | KeyCode::Tab | KeyCode::Navigation => {
+                self.buffer.clear();
+                self.last_fix = None;
+                self.pending_sentence_end = false;
+                self.in_inline_compound = false;
+                self.last_was_word_space = false;
+                EngineDecision::NoOp
+            }
+            KeyCode::Enter => {
+                let decision = if self.buffer.is_empty() {
+                    EngineDecision::NoOp
+                } else {
+                    self.evaluate_boundary('\n', ctx)
+                };
+                if self.pending_sentence_end {
+                    self.at_sentence_start = self.config.sentence_capitalisation;
+                    self.pending_sentence_end = false;
+                }
+                self.in_inline_compound = false;
+                self.last_was_word_space = false;
+                decision
+            }
             KeyCode::Backspace => {
+                self.last_was_word_space = false;
+                self.in_inline_compound = false;
                 if let Some(fix) = self.last_fix.take() {
                     if fix.app_id == ctx.app_id {
                         self.buffer.clear();
@@ -284,52 +431,206 @@ impl Engine {
                 self.buffer.pop();
                 EngineDecision::NoOp
             }
-            KeyCode::Space => self.evaluate_boundary(' ', ctx),
-            KeyCode::Char(ch) if is_boundary_punctuation(ch) => self.evaluate_boundary(ch, ctx),
+            KeyCode::Space => {
+                if self.buffer.is_empty() {
+                    self.in_inline_compound = false;
+                    if self.pending_sentence_end {
+                        self.at_sentence_start = self.config.sentence_capitalisation;
+                        self.pending_sentence_end = false;
+                    }
+                    if self.config.double_space_period
+                        && self.last_was_word_space
+                        && matches!(ctx.mode, AppMode::Autocorrect)
+                    {
+                        self.last_was_word_space = false;
+                        self.at_sentence_start = self.config.sentence_capitalisation;
+                        self.last_fix = None;
+                        return EngineDecision::Replace(EditPlan {
+                            delete_n: 2,
+                            insert_text: String::from(". "),
+                        });
+                    }
+                    self.last_was_word_space = false;
+                    return EngineDecision::NoOp;
+                }
+                let decision = self.evaluate_boundary(' ', ctx);
+                self.in_inline_compound = false;
+                self.last_was_word_space = true;
+                decision
+            }
+            KeyCode::Char(ch) if is_boundary_punctuation(ch) => {
+                self.last_was_word_space = false;
+                let had_word = !self.buffer.is_empty();
+                let decision = self.evaluate_boundary(ch, ctx);
+                let replaced = matches!(decision, EngineDecision::Replace(_));
+                self.pending_sentence_end = matches!(ch, '.' | '!' | '?') && !replaced;
+                self.in_inline_compound =
+                    (self.in_inline_compound || had_word) && !replaced && matches!(ch, '.' | ':');
+                decision
+            }
             KeyCode::Char(ch) => {
                 self.last_fix = None;
+                self.last_was_word_space = false;
+                self.pending_sentence_end = false;
                 self.buffer.push(ch);
                 EngineDecision::NoOp
             }
         }
     }
 
+    fn reset_all_transient(&mut self) {
+        self.buffer.clear();
+        self.last_fix = None;
+        self.at_sentence_start = false;
+        self.pending_sentence_end = false;
+        self.in_inline_compound = false;
+        self.last_was_word_space = false;
+    }
+
+    fn is_never_correct(&self, app_id: &str, lower_word: &str) -> bool {
+        if self.personal_words.contains(lower_word) {
+            return true;
+        }
+        if self
+            .session_never_correct
+            .iter()
+            .any(|(app, w)| app == app_id && w == lower_word)
+        {
+            return true;
+        }
+        self.config_never_correct
+            .iter()
+            .any(|(app, w)| w == lower_word && (app.is_none() || app.as_deref() == Some(app_id)))
+    }
+
     fn evaluate_boundary(&mut self, boundary: char, ctx: &ContextSnapshot) -> EngineDecision {
         if self.buffer.is_empty() || self.buffer.is_overflowed() {
             self.buffer.clear();
             self.last_fix = None;
+            self.at_sentence_start = false;
             return EngineDecision::NoOp;
         }
 
         let word = self.buffer.as_string();
         self.buffer.clear();
 
-        let normalized = word.to_lowercase();
-        if self
-            .session_never_correct
-            .iter()
-            .any(|(app, learned)| app == &ctx.app_id && learned == &normalized)
-        {
+        let sentence_start = self.at_sentence_start;
+        self.at_sentence_start = false;
+
+        if self.in_inline_compound {
             self.last_fix = None;
             return EngineDecision::NoOp;
         }
 
-        let Some(replacement) = baseline_candidate(&word) else {
+        // 1. Optional Yoruba/Igbo dot-below diacritics helper (`o.` -> `ọ`).
+        if self.config.diacritics_helper && boundary == '.' {
+            let allow_diacritic =
+                word.chars().count() == 1 || !self.dictionary.contains(&word.to_lowercase());
+            if allow_diacritic {
+                let with_dot = format!("{word}.");
+                if let Some(diacritic) = rules::apply_diacritic_shortcut(&with_dot) {
+                    return match ctx.mode {
+                        AppMode::Off => EngineDecision::NoOp,
+                        AppMode::SuggestOnly => EngineDecision::Suggest(diacritic),
+                        AppMode::Autocorrect => {
+                            let delete_n = word.chars().count() + 1;
+                            self.last_fix = Some(LastFix {
+                                original_word: word,
+                                original_with_boundary: with_dot,
+                                replacement_len_chars: diacritic.chars().count(),
+                                app_id: ctx.app_id.clone(),
+                            });
+                            EngineDecision::Replace(EditPlan {
+                                delete_n,
+                                insert_text: diacritic,
+                            })
+                        }
+                    };
+                }
+            }
+        }
+
+        // 2. Plain-text snippet expansion (never auto-triggered in SuggestOnly mode unless shown).
+        if let Some(snippet) = self.snippets.get(&word) {
+            let expanded = rules::expand_snippet(
+                &snippet.body,
+                snippet.allow_vars,
+                &self.date_str,
+                &self.time_str,
+                self.clipboard_text.as_deref(),
+                ctx.is_password,
+            );
+            return self.emit_replacement(word, expanded, boundary, ctx);
+        }
+
+        let lower = word.to_lowercase();
+        let never_correct = self.is_never_correct(&ctx.app_id, &lower);
+
+        // 3. CapsLock-accident fix (`tODAY` -> `Today`).
+        let mut candidate: Option<String> = if !never_correct && self.config.capslock_fix {
+            rules::fix_capslock_accident(&word)
+        } else {
+            None
+        };
+
+        // 4. Contractions + SymSpell dictionary lookup (skip URLs, emails, paths, code tokens).
+        if candidate.is_none() && !never_correct && !rules::should_skip_token(&word, sentence_start)
+        {
+            if let Some(contraction) = rules::explicit_contraction(&lower) {
+                let cased = rules::apply_case_like(&word, contraction);
+                if cased != word {
+                    candidate = Some(cased);
+                }
+            } else if let Some(correction) = self.dictionary.lookup(&word, self.config.strength) {
+                let cased = rules::apply_case_like(&word, &correction);
+                if cased != word {
+                    candidate = Some(cased);
+                }
+            }
+        }
+
+        // 5. Sentence-start capitalisation (even for already-valid lowercase words).
+        if sentence_start
+            && self.config.sentence_capitalisation
+            && !rules::should_skip_token(&word, true)
+        {
+            let base = candidate.as_deref().unwrap_or(word.as_str());
+            if base.chars().next().is_some_and(|c| c.is_lowercase()) {
+                candidate = Some(rules::capitalize_first(base));
+            }
+        }
+
+        let Some(replacement) = candidate else {
             self.last_fix = None;
             return EngineDecision::NoOp;
         };
+
+        self.emit_replacement(word, replacement, boundary, ctx)
+    }
+
+    fn emit_replacement(
+        &mut self,
+        word: String,
+        replacement: String,
+        boundary: char,
+        ctx: &ContextSnapshot,
+    ) -> EngineDecision {
+        if replacement == word {
+            self.last_fix = None;
+            return EngineDecision::NoOp;
+        }
 
         match ctx.mode {
             AppMode::Off => EngineDecision::NoOp,
             AppMode::SuggestOnly => {
                 self.last_fix = None;
-                EngineDecision::Suggest(replacement.to_string())
+                EngineDecision::Suggest(replacement)
             }
             AppMode::Autocorrect => {
                 let delete_n = word.chars().count() + 1;
                 let mut insert_text =
                     String::with_capacity(replacement.len() + boundary.len_utf8());
-                insert_text.push_str(replacement);
+                insert_text.push_str(&replacement);
                 insert_text.push(boundary);
 
                 let mut original_with_boundary =
@@ -357,18 +658,6 @@ const fn is_boundary_punctuation(ch: char) -> bool {
     matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | ')')
 }
 
-/// M2 baseline correction rules prior to M3 SymSpell dictionary integration.
-fn baseline_candidate(word: &str) -> Option<&'static str> {
-    match word {
-        "i" => Some("I"),
-        "teh" => Some("the"),
-        "dont" => Some("don't"),
-        "recieve" => Some("receive"),
-        "taht" => Some("that"),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +678,31 @@ mod tests {
             modifiers: Modifiers::default(),
             seq,
         }
+    }
+
+    fn feed_text(engine: &mut Engine, text: &str, ctx: &ContextSnapshot) -> String {
+        let mut doc = String::new();
+        for (idx, ch) in text.chars().enumerate() {
+            let seq = idx as u64 + 1;
+            let code = match ch {
+                ' ' => KeyCode::Space,
+                '\n' => KeyCode::Enter,
+                other => KeyCode::Char(other),
+            };
+            match code {
+                KeyCode::Space => doc.push(' '),
+                KeyCode::Enter => doc.push('\n'),
+                KeyCode::Char(c) => doc.push(c),
+                _ => {}
+            }
+            if let EngineDecision::Replace(plan) = engine.process_event(&key(code, seq), ctx) {
+                for _ in 0..plan.delete_n {
+                    doc.pop();
+                }
+                doc.push_str(&plan.insert_text);
+            }
+        }
+        doc
     }
 
     #[test]
@@ -489,21 +803,9 @@ mod tests {
         let notepad = autocorrect_ctx();
         let mut engine = Engine::new();
 
-        for (seq, ch) in ['t', 'e', 'h'].into_iter().enumerate() {
-            assert_eq!(
-                engine.process_event(&key(KeyCode::Char(ch), seq as u64 + 1), &notepad),
-                EngineDecision::NoOp
-            );
-        }
-        assert_eq!(
-            engine.process_event(&key(KeyCode::Space, 4), &notepad),
-            EngineDecision::Replace(EditPlan {
-                delete_n: 4,
-                insert_text: String::from("the "),
-            })
-        );
+        assert_eq!(feed_text(&mut engine, "teh ", &notepad), "the ");
 
-        // Undo immediately; engine should restore "teh " and suppress re-correcting it in Notepad.
+        // Undo immediately; engine restores "teh " and suppresses re-correcting it in Notepad.
         assert_eq!(
             engine.process_event(&key(KeyCode::Backspace, 5), &notepad),
             EngineDecision::Replace(EditPlan {
@@ -512,45 +814,141 @@ mod tests {
             })
         );
 
-        for (seq, ch) in ['t', 'e', 'h'].into_iter().enumerate() {
-            engine.process_event(&key(KeyCode::Char(ch), seq as u64 + 6), &notepad);
-        }
-        assert_eq!(
-            engine.process_event(&key(KeyCode::Space, 9), &notepad),
-            EngineDecision::NoOp
-        );
+        assert_eq!(feed_text(&mut engine, "teh ", &notepad), "teh ");
 
-        // Other apps remain unaffected by Notepad's undo suppression.
         let mut browser = autocorrect_ctx();
         browser.app_id = String::from("msedge.exe");
-        for (seq, ch) in ['d', 'o', 'n', 't'].into_iter().enumerate() {
-            engine.process_event(&key(KeyCode::Char(ch), seq as u64 + 10), &browser);
-        }
-        assert_eq!(
-            engine.process_event(&key(KeyCode::Space, 14), &browser),
-            EngineDecision::Replace(EditPlan {
-                delete_n: 5,
-                insert_text: String::from("don't "),
-            })
-        );
+        assert_eq!(feed_text(&mut engine, "dont ", &browser), "don't ");
     }
 
     #[test]
-    fn nigerian_pidgin_words_remain_untouched() {
+    fn m3_sentence_capitalisation_capslock_snippets_and_diacritics() {
         let ctx = autocorrect_ctx();
-        let mut engine = Engine::new();
+        let mut engine = Engine::with_config(EngineConfig {
+            diacritics_helper: true,
+            double_space_period: true,
+            ..EngineConfig::default()
+        });
+        engine.upsert_snippet(SnippetDef {
+            trigger: String::from("omw"),
+            body: String::from("On my way!"),
+            allow_vars: false,
+        });
 
-        for word in ["abeg", "wahala"] {
-            for (idx, ch) in word.chars().enumerate() {
-                assert_eq!(
-                    engine.process_event(&key(KeyCode::Char(ch), idx as u64 + 1), &ctx),
-                    EngineDecision::NoOp
-                );
+        assert_eq!(
+            feed_text(&mut engine, "hello. world ", &ctx),
+            "hello. World "
+        );
+        assert_eq!(feed_text(&mut engine, "tODAY ", &ctx), "Today ");
+        assert_eq!(feed_text(&mut engine, "omw ", &ctx), "On my way! ");
+        assert_eq!(feed_text(&mut engine, "o. s. ", &ctx), "ọ ṣ ");
+        assert_eq!(feed_text(&mut engine, "abeg  ", &ctx), "abeg. ");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn prop_delete_n_never_exceeds_typed_word_plus_boundary(
+            chars in proptest::collection::vec(prop::char::range('a', 'z'), 1..20)
+        ) {
+            let ctx = ContextSnapshot {
+                app_id: String::from("notepad.exe"),
+                mode: AppMode::Autocorrect,
+                ..ContextSnapshot::default()
+            };
+            let mut engine = Engine::new();
+            for (idx, ch) in chars.iter().enumerate() {
+                engine.process_event(&KeyEvent {
+                    key: KeyCode::Char(*ch),
+                    modifiers: Modifiers::default(),
+                    seq: idx as u64 + 1,
+                }, &ctx);
             }
-            assert_eq!(
-                engine.process_event(&key(KeyCode::Space, 99), &ctx),
-                EngineDecision::NoOp
-            );
+            if let EngineDecision::Replace(plan) = engine.process_event(&KeyEvent {
+                key: KeyCode::Space,
+                modifiers: Modifiers::default(),
+                seq: 999,
+            }, &ctx) {
+                prop_assert!(plan.delete_n <= chars.len() + 1);
+            }
+        }
+
+        #[test]
+        fn prop_backspace_undo_restores_exact_original(
+            word in "[a-z]{1,12}"
+        ) {
+            let ctx = ContextSnapshot {
+                app_id: String::from("notepad.exe"),
+                mode: AppMode::Autocorrect,
+                ..ContextSnapshot::default()
+            };
+            let mut engine = Engine::new();
+            let mut doc = String::new();
+            for (idx, ch) in word.chars().enumerate() {
+                doc.push(ch);
+                engine.process_event(&KeyEvent {
+                    key: KeyCode::Char(ch),
+                    modifiers: Modifiers::default(),
+                    seq: idx as u64 + 1,
+                }, &ctx);
+            }
+            doc.push(' ');
+            if let EngineDecision::Replace(plan) = engine.process_event(&KeyEvent {
+                key: KeyCode::Space,
+                modifiers: Modifiers::default(),
+                seq: 100,
+            }, &ctx) {
+                for _ in 0..plan.delete_n {
+                    doc.pop();
+                }
+                doc.push_str(&plan.insert_text);
+
+                // Physical Backspace removes 1 char before Engine's undo plan runs.
+                doc.pop();
+                if let EngineDecision::Replace(undo) = engine.process_event(&KeyEvent {
+                    key: KeyCode::Backspace,
+                    modifiers: Modifiers::default(),
+                    seq: 101,
+                }, &ctx) {
+                    for _ in 0..undo.delete_n {
+                        doc.pop();
+                    }
+                    doc.push_str(&undo.insert_text);
+                }
+                prop_assert_eq!(doc, format!("{word} "));
+            }
+        }
+
+        #[test]
+        fn prop_buffer_never_exceeds_32_and_clears_on_focus_loss(
+            chars in proptest::collection::vec(prop::char::range('a', 'z'), 0..64)
+        ) {
+            let ctx = ContextSnapshot {
+                app_id: String::from("notepad.exe"),
+                mode: AppMode::Autocorrect,
+                ..ContextSnapshot::default()
+            };
+            let mut engine = Engine::new();
+            for (idx, ch) in chars.iter().enumerate() {
+                engine.process_event(&KeyEvent {
+                    key: KeyCode::Char(*ch),
+                    modifiers: Modifiers::default(),
+                    seq: idx as u64 + 1,
+                }, &ctx);
+                prop_assert!(engine.buffered_chars() <= MAX_BUFFER_CHARS);
+            }
+            engine.process_event(&KeyEvent {
+                key: KeyCode::FocusLost,
+                modifiers: Modifiers::default(),
+                seq: 999,
+            }, &ctx);
+            prop_assert_eq!(engine.buffered_chars(), 0);
         }
     }
 }
