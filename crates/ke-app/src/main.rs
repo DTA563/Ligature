@@ -1,7 +1,7 @@
-//! Ligature desktop host entry point (Milestone M1 — Observe).
+//! Ligature desktop host entry point (Milestone M3 — Brain).
 //!
-//! Runs the native Win32 tray, `Ctrl+Alt+P` global pause hotkey, and the
-//! count-only `WH_KEYBOARD_LL` observer loop. Never logs or stores typed text.
+//! Runs the native Win32 tray, `Ctrl+Alt+P` global pause hotkey, count-only
+//! observer/injector loop, offline SymSpell engine, and local SQLite store.
 
 #[cfg(windows)]
 mod tray;
@@ -13,8 +13,8 @@ use ke_store::{AppRule, MemoryStore, SettingsStore};
 
 fn run_smoke_check() {
     let mut store = MemoryStore::new();
-    store.set_setting(String::from("engine_enabled"), String::from("false"));
-    store.upsert_app_rule(AppRule {
+    let _ = store.set_setting(String::from("engine_enabled"), String::from("false"));
+    let _ = store.upsert_app_rule(AppRule {
         exe: String::from("windowsterminal.exe"),
         mode: AppMode::Off,
     });
@@ -23,12 +23,14 @@ fn run_smoke_check() {
     let engine = Engine::new();
     let shared = HookSharedState::new();
     let ctx = backend.context();
+    let rules_count = store.list_app_rules().map(|r| r.len()).unwrap_or(0);
 
     println!(
-        "Ligature M1 smoke ok (mode={:?}, buffered_chars={}, rules={}, {})",
+        "Ligature M3 smoke ok (mode={:?}, buffered_chars={}, dict_words={}, rules={}, {})",
         ctx.mode,
         engine.buffered_chars(),
-        store.list_app_rules().len(),
+        engine.dictionary_word_count(),
+        rules_count,
         shared.snapshot()
     );
 }

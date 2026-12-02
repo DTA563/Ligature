@@ -3,16 +3,18 @@
 //! Logs and displays **only** aggregate counts and callback latency metrics—never
 //! keystrokes, characters, words, or window titles.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ke_core::{Engine, EngineDecision};
+use ke_core::{Engine, EngineConfig, EngineDecision, SnippetDef, Strength};
 use ke_input::queue::{HookSharedState, MetricsSnapshot};
 use ke_input::windows::watchdog::WatchdogHealth;
 use ke_input::windows::WindowsInputBackend;
 use ke_input::InputBackend;
+use ke_store::{MemoryStore, SettingsStore, SqliteStore};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -246,7 +248,61 @@ fn print_metrics(state: u8, snap: MetricsSnapshot) {
     println!("[ligature] state={} {snap}", state_label(state));
 }
 
-/// Runs the Windows tray + `Ctrl+Alt+P` hotkey + M2 observe/inject engine loop.
+fn open_local_store() -> Box<dyn SettingsStore> {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let db_path = PathBuf::from(local_app_data)
+            .join("Ligature")
+            .join("data.db");
+        if let Ok(sqlite) = SqliteStore::open(&db_path) {
+            return Box::new(sqlite);
+        }
+    }
+    Box::new(MemoryStore::new())
+}
+
+fn setting_bool(store: &dyn SettingsStore, key: &str, default: bool) -> bool {
+    match store.get_setting(key).ok().flatten().as_deref() {
+        Some("true" | "1") => true,
+        Some("false" | "0") => false,
+        _ => default,
+    }
+}
+
+fn build_engine_from_store(store: &dyn SettingsStore) -> Engine {
+    let strength = match store.get_setting("strength").ok().flatten().as_deref() {
+        Some("gentle") => Strength::Gentle,
+        Some("eager") => Strength::Eager,
+        _ => Strength::Standard,
+    };
+
+    let config = EngineConfig {
+        strength,
+        enable_en_ng: setting_bool(store, "pack_en_ng", true),
+        enable_pcm: setting_bool(store, "pack_pcm", true),
+        sentence_capitalisation: setting_bool(store, "sentence_capitalisation", true),
+        capslock_fix: setting_bool(store, "capslock_fix", true),
+        double_space_period: setting_bool(store, "double_space_period", false),
+        diacritics_helper: setting_bool(store, "diacritics_helper", false),
+    };
+
+    let mut engine = Engine::with_config(config);
+    for entry in store.list_user_words().unwrap_or_default() {
+        engine.add_personal_word(&entry.word);
+    }
+    for snippet in store.list_snippets().unwrap_or_default() {
+        engine.upsert_snippet(SnippetDef {
+            trigger: snippet.trigger,
+            body: snippet.body,
+            allow_vars: snippet.allow_vars,
+        });
+    }
+    for rule in store.list_never_correct().unwrap_or_default() {
+        engine.add_never_correct(rule.app.as_deref(), &rule.word);
+    }
+    engine
+}
+
+/// Runs the Windows tray + `Ctrl+Alt+P` hotkey + M2/M3 observe/inject engine loop.
 pub fn run_tray_app(initial_autocorrect: bool) -> Result<(), String> {
     let shared = Arc::new(HookSharedState::new());
     let _ = SHARED_METRICS.set(Arc::clone(&shared));
@@ -341,11 +397,13 @@ pub fn run_tray_app(initial_autocorrect: bool) -> Result<(), String> {
     let observer = thread::Builder::new()
         .name(String::from("ligature-observer"))
         .spawn(move || {
+            let store = open_local_store();
             let mut backend = WindowsInputBackend::new(Arc::clone(&shared));
             backend.set_autocorrect_enabled(initial_autocorrect);
-            let mut engine = Engine::new();
+            let mut engine = build_engine_from_store(store.as_ref());
             let mut last_logged = shared.snapshot();
             let mut last_log_time = Instant::now();
+            let mut last_activity = Instant::now();
             let mut watchdog_ticks = 0_u32;
 
             if backend.start_observing().is_ok() {
@@ -400,10 +458,17 @@ pub fn run_tray_app(initial_autocorrect: bool) -> Result<(), String> {
 
                 if backend.is_observing() {
                     while let Some(ev) = backend.next_event() {
+                        last_activity = Instant::now();
                         let ctx = backend.context();
                         if let EngineDecision::Replace(plan) = engine.process_event(&ev, &ctx) {
                             let _ = backend.inject(&plan);
                         }
+                    }
+
+                    if engine.buffered_chars() > 0
+                        && last_activity.elapsed() >= Duration::from_secs(5)
+                    {
+                        engine.on_idle_timeout();
                     }
 
                     watchdog_ticks = watchdog_ticks.wrapping_add(1);

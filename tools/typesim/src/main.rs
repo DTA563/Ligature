@@ -1,16 +1,21 @@
-//! Deterministic key-sequence replay tool for `ke-core`.
+//! Deterministic key-sequence replay tool and M3 precision gate for `ke-core`.
 
 use std::process::ExitCode;
 
 use ke_core::{
-    AppMode, ContextSnapshot, EditPlan, Engine, EngineDecision, KeyCode, KeyEvent, Modifiers,
+    AppMode, ContextSnapshot, EditPlan, Engine, EngineConfig, EngineDecision, KeyCode, KeyEvent,
+    Modifiers, SnippetDef,
 };
 
 struct Fixture {
     name: &'static str,
+    config: EngineConfig,
+    snippets: Vec<SnippetDef>,
+    clipboard: Option<&'static str>,
     ctx: ContextSnapshot,
     events: Vec<KeyEvent>,
     expected_final_text: &'static str,
+    is_false_positive_guard: bool,
 }
 
 fn key(code: KeyCode, seq: u64) -> KeyEvent {
@@ -33,6 +38,20 @@ fn ctrl_key(ch: char, seq: u64) -> KeyEvent {
     }
 }
 
+fn text_events(text: &str) -> Vec<KeyEvent> {
+    text.chars()
+        .enumerate()
+        .map(|(idx, ch)| {
+            let code = match ch {
+                ' ' => KeyCode::Space,
+                '\n' => KeyCode::Enter,
+                other => KeyCode::Char(other),
+            };
+            key(code, idx as u64 + 1)
+        })
+        .collect()
+}
+
 fn apply_plan(doc: &mut String, plan: &EditPlan) {
     for _ in 0..plan.delete_n {
         doc.pop();
@@ -41,8 +60,15 @@ fn apply_plan(doc: &mut String, plan: &EditPlan) {
 }
 
 fn replay(fixture: &Fixture) -> Result<String, String> {
-    let mut engine = Engine::new();
+    let mut engine = Engine::with_config(fixture.config);
+    engine.set_clock_context(String::from("2026-12-02"), String::from("00:50"));
+    engine.set_clipboard_for_trigger(fixture.clipboard.map(str::to_string));
+    for snippet in &fixture.snippets {
+        engine.upsert_snippet(snippet.clone());
+    }
+
     let mut doc = String::new();
+    let mut edits_count = 0_usize;
 
     for event in &fixture.events {
         if !event.modifiers.any_shortcut() {
@@ -66,8 +92,16 @@ fn replay(fixture: &Fixture) -> Result<String, String> {
                     doc.chars().count()
                 ));
             }
+            edits_count += 1;
             apply_plan(&mut doc, &plan);
         }
+    }
+
+    if fixture.is_false_positive_guard && edits_count > 0 {
+        return Err(format!(
+            "{}: false positive triggered ({edits_count} unexpected edits), got {:?}",
+            fixture.name, doc
+        ));
     }
 
     if doc != fixture.expected_final_text {
@@ -80,18 +114,25 @@ fn replay(fixture: &Fixture) -> Result<String, String> {
     Ok(doc)
 }
 
-fn word_events(word: &str, start_seq: &mut u64) -> Vec<KeyEvent> {
-    let mut events = Vec::with_capacity(word.len() + 1);
-    for ch in word.chars() {
-        *start_seq += 1;
-        events.push(key(KeyCode::Char(ch), *start_seq));
+fn default_fixture(
+    name: &'static str,
+    ctx: ContextSnapshot,
+    events: Vec<KeyEvent>,
+    expected_final_text: &'static str,
+) -> Fixture {
+    Fixture {
+        name,
+        config: EngineConfig::default(),
+        snippets: Vec::new(),
+        clipboard: None,
+        ctx,
+        events,
+        expected_final_text,
+        is_false_positive_guard: false,
     }
-    *start_seq += 1;
-    events.push(key(KeyCode::Space, *start_seq));
-    events
 }
 
-fn m0_and_m2_fixtures() -> Vec<Fixture> {
+fn all_fixtures() -> Vec<Fixture> {
     let notepad = ContextSnapshot {
         app_id: String::from("notepad.exe"),
         mode: AppMode::Autocorrect,
@@ -104,103 +145,227 @@ fn m0_and_m2_fixtures() -> Vec<Fixture> {
         ..ContextSnapshot::default()
     };
 
-    let mut undo_learn_events = Vec::new();
-    let mut seq = 0_u64;
-    undo_learn_events.extend(word_events("teh", &mut seq));
-    seq += 1;
-    undo_learn_events.push(key(KeyCode::Backspace, seq));
-    undo_learn_events.extend(word_events("teh", &mut seq));
+    let mut undo_learn_events = text_events("teh ");
+    let next_seq = undo_learn_events.len() as u64 + 1;
+    undo_learn_events.push(key(KeyCode::Backspace, next_seq));
+    for (idx, mut ev) in text_events("teh ").into_iter().enumerate() {
+        ev.seq = next_seq + idx as u64 + 1;
+        undo_learn_events.push(ev);
+    }
 
-    let mut pidgin_events = Vec::new();
-    let mut pidgin_seq = 0_u64;
-    pidgin_events.extend(word_events("abeg", &mut pidgin_seq));
-    pidgin_events.extend(word_events("wahala", &mut pidgin_seq));
-
-    vec![
-        Fixture {
-            name: "standalone_i_autocorrect",
-            ctx: notepad.clone(),
-            events: vec![
-                key(KeyCode::Char('i'), 1),
-                key(KeyCode::Space, 2),
-                key(KeyCode::Char('a'), 3),
-                key(KeyCode::Char('m'), 4),
-                key(KeyCode::Space, 5),
-            ],
-            expected_final_text: "I am ",
-        },
-        Fixture {
-            name: "standalone_i_backspace_undo",
-            ctx: notepad.clone(),
-            events: vec![
+    let mut fixtures = vec![
+        default_fixture(
+            "standalone_i_autocorrect",
+            notepad.clone(),
+            text_events("i am "),
+            "I am ",
+        ),
+        default_fixture(
+            "standalone_i_backspace_undo",
+            notepad.clone(),
+            vec![
                 key(KeyCode::Char('i'), 1),
                 key(KeyCode::Space, 2),
                 key(KeyCode::Backspace, 3),
             ],
-            expected_final_text: "i ",
-        },
-        Fixture {
-            name: "password_field_untouched",
-            ctx: password,
-            events: vec![key(KeyCode::Char('i'), 1), key(KeyCode::Space, 2)],
-            expected_final_text: "i ",
-        },
-        Fixture {
-            name: "shortcut_clears_buffer",
-            ctx: notepad.clone(),
-            events: vec![
+            "i ",
+        ),
+        default_fixture(
+            "password_field_untouched",
+            password.clone(),
+            text_events("i "),
+            "i ",
+        ),
+        default_fixture(
+            "shortcut_clears_buffer",
+            notepad.clone(),
+            vec![
                 key(KeyCode::Char('i'), 1),
                 ctrl_key('a', 2),
                 key(KeyCode::Space, 3),
             ],
-            expected_final_text: "i ",
-        },
+            "i ",
+        ),
+        default_fixture(
+            "teh_autocorrect",
+            notepad.clone(),
+            text_events("teh "),
+            "the ",
+        ),
+        default_fixture(
+            "dont_autocorrect",
+            notepad.clone(),
+            text_events("dont "),
+            "don't ",
+        ),
+        default_fixture(
+            "undo_teaches_session_never_correct",
+            notepad.clone(),
+            undo_learn_events,
+            "teh teh ",
+        ),
         Fixture {
-            name: "teh_autocorrect",
-            ctx: notepad.clone(),
-            events: {
-                let mut s = 0;
-                word_events("teh", &mut s)
-            },
-            expected_final_text: "the ",
+            is_false_positive_guard: true,
+            ..default_fixture(
+                "nigerian_pidgin_untouched",
+                notepad.clone(),
+                text_events("abeg wahala "),
+                "abeg wahala ",
+            )
         },
-        Fixture {
-            name: "dont_autocorrect",
-            ctx: notepad.clone(),
-            events: {
-                let mut s = 0;
-                word_events("dont", &mut s)
-            },
-            expected_final_text: "don't ",
+    ];
+
+    // M3 SymSpell 15-typo recall corpus.
+    let typo_pairs = [
+        ("typo_teh", "teh ", "the "),
+        ("typo_taht", "taht ", "that "),
+        ("typo_recieve", "recieve ", "receive "),
+        ("typo_definately", "definately ", "definitely "),
+        ("typo_seperate", "seperate ", "separate "),
+        ("typo_occured", "occured ", "occurred "),
+        ("typo_becuase", "becuase ", "because "),
+        ("typo_wiht", "wiht ", "with "),
+        ("typo_adn", "adn ", "and "),
+        ("typo_thier", "thier ", "their "),
+        ("typo_freind", "freind ", "friend "),
+        ("typo_untill", "untill ", "until "),
+        ("typo_woudl", "woudl ", "would "),
+        ("typo_beleive", "beleive ", "believe "),
+        ("typo_tommorrow", "tommorrow ", "tomorrow "),
+    ];
+    for (name, input, expected) in typo_pairs {
+        fixtures.push(default_fixture(
+            name,
+            notepad.clone(),
+            text_events(input),
+            expected,
+        ));
+    }
+
+    // M3 casing, contractions, snippets, diacritics, and double-space-period.
+    fixtures.push(default_fixture(
+        "sentence_start_capitalisation",
+        notepad.clone(),
+        text_events("hello. world "),
+        "hello. World ",
+    ));
+    fixtures.push(default_fixture(
+        "capslock_accident_fix",
+        notepad.clone(),
+        text_events("tODAY "),
+        "Today ",
+    ));
+    fixtures.push(default_fixture(
+        "contractions_corpus",
+        notepad.clone(),
+        text_events("dont cant im "),
+        "don't can't I'm ",
+    ));
+    fixtures.push(Fixture {
+        name: "snippet_expansion",
+        config: EngineConfig::default(),
+        snippets: vec![SnippetDef {
+            trigger: String::from("omw"),
+            body: String::from("On my way!"),
+            allow_vars: false,
+        }],
+        clipboard: None,
+        ctx: notepad.clone(),
+        events: text_events("omw "),
+        expected_final_text: "On my way! ",
+        is_false_positive_guard: false,
+    });
+    fixtures.push(Fixture {
+        name: "snippet_clipboard_blocked_in_password",
+        config: EngineConfig::default(),
+        snippets: vec![SnippetDef {
+            trigger: String::from("tok"),
+            body: String::from("{clipboard}"),
+            allow_vars: true,
+        }],
+        clipboard: Some("super-secret"),
+        ctx: password,
+        events: text_events("tok "),
+        expected_final_text: "tok ",
+        is_false_positive_guard: true,
+    });
+    fixtures.push(Fixture {
+        name: "yoruba_diacritics_helper",
+        config: EngineConfig {
+            diacritics_helper: true,
+            ..EngineConfig::default()
         },
-        Fixture {
-            name: "undo_teaches_session_never_correct",
-            ctx: notepad.clone(),
-            events: undo_learn_events,
-            expected_final_text: "teh teh ",
-        },
-        Fixture {
-            name: "nigerian_pidgin_untouched",
-            ctx: notepad,
-            events: pidgin_events,
-            expected_final_text: "abeg wahala ",
-        },
-    ]
+        snippets: Vec::new(),
+        clipboard: None,
+        ctx: notepad.clone(),
+        events: text_events("o. s. "),
+        expected_final_text: "ọ ṣ ",
+        is_false_positive_guard: false,
+    });
+
+    // False-positive precision gate: Nigerian English, Pidgin, names, code, URLs, paths.
+    let fp_inputs = [
+        (
+            "fp_nigerian_english_and_pidgin",
+            "abeg wahala oga sha sef wetin jollof danfo Adebayo Chinedu Lagos ",
+        ),
+        (
+            "fp_code_urls_emails_paths",
+            "camelCase snake_case v2 https://ligature.app david@example.com C:\\Users\\david ",
+        ),
+    ];
+    for (name, input) in fp_inputs {
+        fixtures.push(Fixture {
+            is_false_positive_guard: true,
+            ..default_fixture(name, notepad.clone(), text_events(input), input)
+        });
+    }
+
+    fixtures
 }
 
-fn run_all() -> Result<usize, Vec<String>> {
-    let fixtures = m0_and_m2_fixtures();
+struct Summary {
+    total: usize,
+    typo_total: usize,
+    typo_passed: usize,
+    false_positives: usize,
+}
+
+fn run_all() -> Result<Summary, Vec<String>> {
+    let fixtures = all_fixtures();
     let total = fixtures.len();
+    let mut typo_total = 0_usize;
+    let mut typo_passed = 0_usize;
+    let mut false_positives = 0_usize;
     let mut errors = Vec::new();
 
     for fixture in &fixtures {
-        if let Err(err) = replay(fixture) {
-            errors.push(err);
+        let is_typo = fixture.name.starts_with("typo_");
+        if is_typo {
+            typo_total += 1;
+        }
+        match replay(fixture) {
+            Ok(_) => {
+                if is_typo {
+                    typo_passed += 1;
+                }
+            }
+            Err(err) => {
+                if fixture.is_false_positive_guard {
+                    false_positives += 1;
+                }
+                errors.push(err);
+            }
         }
     }
 
     if errors.is_empty() {
-        Ok(total)
+        Ok(Summary {
+            total,
+            typo_total,
+            typo_passed,
+            false_positives,
+        })
     } else {
         Err(errors)
     }
@@ -208,8 +373,14 @@ fn run_all() -> Result<usize, Vec<String>> {
 
 fn main() -> ExitCode {
     match run_all() {
-        Ok(count) => {
-            println!("typesim: all {count} fixtures passed");
+        Ok(summary) => {
+            let recall_pct = (summary.typo_passed * 100)
+                .checked_div(summary.typo_total)
+                .unwrap_or(100);
+            println!(
+                "typesim: all {} fixtures passed (typo_recall={recall_pct}%, false_positives={})",
+                summary.total, summary.false_positives
+            );
             ExitCode::SUCCESS
         }
         Err(errors) => {
@@ -226,7 +397,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_m0_fixtures_pass() {
+    fn all_m0_m2_m3_fixtures_pass() {
         let result = run_all();
         assert!(result.is_ok(), "typesim failures: {:?}", result.err());
     }
