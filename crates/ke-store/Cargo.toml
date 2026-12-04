@@ -7,7 +7,7 @@ description = "Local settings, personal dictionary, snippets, and per-app rule s
 
 [dependencies]
 ke-core = { path = "../ke-core" }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 [lints]
 workspace = true
