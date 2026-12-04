@@ -13,12 +13,27 @@ $resolvedOutDir = (Resolve-Path $OutDir).Path
 # Collect release artifacts if explicit paths were not supplied
 $filesToHash = @()
 if ($ArtifactPaths.Count -gt 0) {
+    $seenPaths = @{}
     foreach ($p in $ArtifactPaths) {
         if (Test-Path $p) {
-            $filesToHash += (Resolve-Path $p).Path
+            $resolved = (Resolve-Path $p).Path
+            if (-not $seenPaths.ContainsKey($resolved)) {
+                $seenPaths[$resolved] = $true
+                $filesToHash += $resolved
+            }
         }
     }
+    $filesToHash = $filesToHash | Sort-Object { [System.IO.Path]::GetFileName($_) }
 } else {
+    $byName = @{}
+    $existingInOut = Get-ChildItem -Path $resolvedOutDir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notin @("SHA256SUMS.txt", "ligature-sbom.cdx.json") }
+    foreach ($item in $existingInOut) {
+        if (-not $byName.ContainsKey($item.Name)) {
+            $byName[$item.Name] = $item.FullName
+        }
+    }
+
     $candidates = @(
         "target/release/ke-app.exe",
         "target/release/bundle/nsis/*.exe",
@@ -27,19 +42,14 @@ if ($ArtifactPaths.Count -gt 0) {
     foreach ($pattern in $candidates) {
         $matched = Get-Item -Path $pattern -ErrorAction SilentlyContinue
         foreach ($item in $matched) {
-            $filesToHash += $item.FullName
+            if (-not $byName.ContainsKey($item.Name)) {
+                $byName[$item.Name] = $item.FullName
+            }
         }
     }
-    $existingInOut = Get-ChildItem -Path $resolvedOutDir -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notin @("SHA256SUMS.txt", "ligature-sbom.cdx.json") }
-    foreach ($item in $existingInOut) {
-        if ($filesToHash -notcontains $item.FullName) {
-            $filesToHash += $item.FullName
-        }
-    }
-}
 
-$filesToHash = $filesToHash | Sort-Object -Unique
+    $filesToHash = $byName.Keys | Sort-Object | ForEach-Object { $byName[$_] }
+}
 $checksumLines = @()
 foreach ($file in $filesToHash) {
     $hash = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -50,7 +50,7 @@ Every release binary must meet these non-negotiable standards:
 
 Canonical release artifacts are produced exclusively by the SHA-pinned GitHub Actions workflow [`.github/workflows/release.yml`](../.github/workflows/release.yml) when a semantic version tag (`v*.*.*`) is pushed:
 1. Workflow runs full UI + Rust + `privacy_audit` + `typesim` + `compat-harness --self-test` + `cargo-deny` + banned-network checks.
-2. Builds `cargo build --release -p ke-app` (and installers when bundled).
+2. Builds plain `ke-app.exe` and the NSIS installer (`Ligature_<version>_x64-setup.exe`) via `cargo tauri build --bundles nsis` (without packers).
 3. Runs [`packaging/scripts/generate-checksums-and-sbom.ps1`](../packaging/scripts/generate-checksums-and-sbom.ps1) to generate:
    - `SHA256SUMS.txt` (SHA-256 hashes of all release binaries/installers)
    - `ligature-sbom.cdx.json` (CycloneDX 1.5 JSON SBOM derived from `cargo metadata --format-version 1`)
@@ -66,7 +66,7 @@ Canonical release artifacts are produced exclusively by the SHA-pinned GitHub Ac
    - Download the signed artifact and verify every signed file locally:
      ```powershell
      signtool verify /pa .\ke-app.exe
-     signtool verify /pa .\Ligature-0.1.0-x64-setup.exe
+     signtool verify /pa .\Ligature_0.1.0_x64-setup.exe
      ```
    - Regenerate `SHA256SUMS.txt` against the final signed artifacts and attach them to the draft GitHub Release.
 2. **Microsoft Store (MSIX):**

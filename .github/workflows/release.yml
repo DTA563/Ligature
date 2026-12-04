@@ -53,22 +53,39 @@ jobs:
             Write-Error "Banned networking crate detected in dependency tree!"
             exit 1
           }
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        with:
+          tool: cargo-deny
       - name: cargo-deny check
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
-      - name: Build plain release binary (no packers)
-        run: cargo build -j 2 --release -p ke-app
-      - name: Stage checksums and CycloneDX SBOM
+        run: cargo deny check
+      - name: Install tauri-cli
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        with:
+          tool: tauri-cli
+      - name: Build plain release binary and NSIS installer (no packers)
+        working-directory: crates/ke-app
+        run: cargo tauri build --bundles nsis
+      - name: Stage release artifacts, checksums, and CycloneDX SBOM
         shell: pwsh
         run: |
-          Copy-Item target/release/ke-app.exe -Destination target/release-artifacts/ke-app.exe -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Path target/release-artifacts -Force | Out-Null
           Copy-Item target/release/ke-app.exe -Destination target/release-artifacts/ke-app.exe -Force
+          $nsisInstallers = @(Get-Item -Path target/release/bundle/nsis/*-setup.exe -ErrorAction Stop)
+          if ($nsisInstallers.Count -eq 0) {
+            Write-Error "Expected NSIS installer (*-setup.exe) under target/release/bundle/nsis/."
+            exit 1
+          }
+          foreach ($installer in $nsisInstallers) {
+            Copy-Item $installer.FullName -Destination (Join-Path target/release-artifacts $installer.Name) -Force
+          }
           pwsh -ExecutionPolicy Bypass -File packaging/scripts/generate-checksums-and-sbom.ps1 -OutDir target/release-artifacts
       - name: Attest build provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             target/release-artifacts/ke-app.exe
+            target/release-artifacts/*-setup.exe
             target/release-artifacts/SHA256SUMS.txt
             target/release-artifacts/ligature-sbom.cdx.json
       - name: Create draft GitHub Release
@@ -79,5 +96,6 @@ jobs:
           generate_release_notes: true
           files: |
             target/release-artifacts/ke-app.exe
+            target/release-artifacts/*-setup.exe
             target/release-artifacts/SHA256SUMS.txt
             target/release-artifacts/ligature-sbom.cdx.json
