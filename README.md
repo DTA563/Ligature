@@ -31,6 +31,14 @@ You can verify Ligature's privacy guarantees directly in the code and on your ma
 
 ---
 
+## Downloads
+
+Official Windows installers and binaries are distributed exclusively through [**GitHub Releases**](https://github.com/DTA563/Ligature/releases) (and planned Microsoft Store / `winget` channels once certified), accompanied by `SHA256SUMS.txt`, a CycloneDX 1.5 SBOM (`ligature-sbom.cdx.json`), and GitHub build provenance attestations. Ligature binaries are compiled without UPX or binary packers; see [`PRIVACY.md`](PRIVACY.md) and [`docs/RELEASING.md`](docs/RELEASING.md) for verification steps.
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+---
+
 ## Documentation & Trust Links
 
 - **Privacy & Verification:** [`PRIVACY.md`](PRIVACY.md)
