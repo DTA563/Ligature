@@ -3,6 +3,7 @@ name = "compat-harness"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Native Win32 compatibility harness for verifying Ligature context rules and SendInput"
 
 [dependencies]

@@ -3,6 +3,7 @@ name = "ke-input"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Platform input backend abstraction and Windows hook/injection boundary for Ligature"
 
 [dependencies]

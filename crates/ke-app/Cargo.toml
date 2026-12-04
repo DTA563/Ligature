@@ -3,6 +3,7 @@ name = "ke-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 authors.workspace = true
 repository.workspace = true
 description = "Offline typing assistant (keyboard hook)"

@@ -3,6 +3,7 @@ name = "ke-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Pure-Rust typing decision engine for Ligature (zero OS calls)"
 
 [dev-dependencies]

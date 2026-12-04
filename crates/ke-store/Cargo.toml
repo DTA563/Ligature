@@ -3,6 +3,7 @@ name = "ke-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Local settings, personal dictionary, snippets, and per-app rule store for Ligature"
 
 [dependencies]
