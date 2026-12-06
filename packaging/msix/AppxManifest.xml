@@ -6,15 +6,15 @@
   IgnorableNamespaces="uap rescap">
 
   <Identity
-    Name="DTA563.Ligature"
-    Publisher="CN=David Abe"
-    Version="0.1.0.0"
+    Name="DavidAbe.Ligature"
+    Publisher="CN=917FB16D-54FA-4A11-BB07-5CD018A95B77"
+    Version="1.0.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
     <DisplayName>Ligature</DisplayName>
     <PublisherDisplayName>David Abe</PublisherDisplayName>
-    <Logo>icons\128x128.png</Logo>
+    <Logo>assets\StoreLogo.png</Logo>
     <Description>Offline typing assistant (keyboard hook)</Description>
   </Properties>
 
@@ -37,10 +37,10 @@
       <uap:VisualElements
         DisplayName="Ligature"
         Description="Offline typing assistant (keyboard hook)"
-        BackgroundColor="#F5F0E6"
-        Square150x150Logo="icons\128x128.png"
-        Square44x44Logo="icons\32x32.png">
-        <uap:DefaultTile Wide310x150Logo="icons\128x128.png" />
+        BackgroundColor="#1D1C17"
+        Square150x150Logo="assets\Square150x150Logo.png"
+        Square44x44Logo="assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="assets\Wide310x150Logo.png" />
       </uap:VisualElements>
     </Application>
   </Applications>
