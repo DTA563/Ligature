@@ -161,8 +161,34 @@ export const ipcClient = {
     return raw;
   },
 
+  getOnboardingCompleted(): Promise<boolean> {
+    return invokeIpc("get_onboarding_completed", undefined, () => {
+      try {
+        return window.localStorage.getItem("ligature.onboardingDone") === "1";
+      } catch {
+        return false;
+      }
+    });
+  },
+
+  setOnboardingCompleted(completed: boolean): Promise<void> {
+    return invokeIpc("complete_onboarding", { completed }, () => {
+      try {
+        if (completed) {
+          window.localStorage.setItem("ligature.onboardingDone", "1");
+        } else {
+          window.localStorage.removeItem("ligature.onboardingDone");
+        }
+      } catch {
+        // Ignore storage unavailability in restricted contexts.
+      }
+    });
+  },
+
   evalTestField(input: TestFieldInput): Promise<TestFieldResult> {
-    return Promise.resolve(mockBackend.evalTestField(input));
+    return invokeIpc("eval_test_field", { input }, () =>
+      mockBackend.evalTestField(input),
+    );
   },
 
   acceptTestFieldSuggestion(
@@ -174,8 +200,10 @@ export const ipcClient = {
       endOffset: number;
     },
   ): Promise<{ text: string; ledgerUpdated: boolean }> {
-    return Promise.resolve(
-      mockBackend.acceptTestFieldSuggestion(text, suggestion),
+    return invokeIpc(
+      "accept_test_field_suggestion",
+      { text, suggestion },
+      () => mockBackend.acceptTestFieldSuggestion(text, suggestion),
     );
   },
 };

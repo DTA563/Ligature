@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
 import { ipcClient } from "../ipc/client";
 import type { TestFieldResult } from "../ipc/types";
 import { SegmentedControl } from "./Controls";
@@ -6,11 +6,13 @@ import { Pill } from "./Pill";
 
 interface TestFieldBoxProps {
   suggestOnlyGlobal: boolean;
+  enabled?: boolean;
   onAfterChange?: (bufferedChars: number) => void;
 }
 
 export function TestFieldBox({
   suggestOnlyGlobal,
+  enabled = true,
   onAfterChange,
 }: TestFieldBoxProps) {
   const [text, setText] = useState("");
@@ -23,51 +25,109 @@ export function TestFieldBox({
   const [suggestion, setSuggestion] =
     useState<TestFieldResult["suggestion"]>(null);
   const [undoNotice, setUndoNotice] = useState<string | null>(null);
+  const [justFixed, setJustFixed] = useState(false);
+
   const justPressedBackspaceRef = useRef(false);
+  const textRef = useRef(text);
+  const lastFixRef = useRef(lastAppliedFix);
+  const suggestionRef = useRef(suggestion);
+  const flashTimerRef = useRef<number | null>(null);
+
+  textRef.current = text;
+  lastFixRef.current = lastAppliedFix;
+  suggestionRef.current = suggestion;
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+      }
+    };
+  }, []);
+
+  const triggerFixFlash = () => {
+    if (flashTimerRef.current !== null) {
+      window.clearTimeout(flashTimerRef.current);
+    }
+    setJustFixed(true);
+    flashTimerRef.current = window.setTimeout(() => {
+      flashTimerRef.current = null;
+      setJustFixed(false);
+    }, 220);
+  };
 
   const activeSuggestMode =
     suggestOnlyGlobal || previewMode === "suggestOnly";
 
   const handleChange = async (event: ChangeEvent<HTMLTextAreaElement>) => {
     const nextRaw = event.target.value;
+    const prevSnapshot = textRef.current;
+    const fixSnapshot = lastFixRef.current;
     const keyPressed = justPressedBackspaceRef.current
       ? "Backspace"
       : undefined;
     justPressedBackspaceRef.current = false;
 
-    const result = await ipcClient.evalTestField({
-      previousText: text,
-      nextText: nextRaw,
-      keyPressed,
-      suggestOnlyOverride: activeSuggestMode,
-      lastAppliedFix,
-    });
+    try {
+      const result = await ipcClient.evalTestField({
+        previousText: prevSnapshot,
+        nextText: nextRaw,
+        keyPressed,
+        suggestOnlyOverride: activeSuggestMode,
+        lastAppliedFix: fixSnapshot,
+      });
 
-    setText(result.text);
-    setBufferedChars(result.bufferedChars);
-    setLastAppliedFix(result.appliedFix);
-    setSuggestion(result.suggestion);
-    if (result.undoNotice) {
-      setUndoNotice(result.undoNotice);
-    } else if (result.appliedFix) {
-      setUndoNotice(null);
+      textRef.current = result.text;
+      lastFixRef.current = result.appliedFix;
+      suggestionRef.current = result.suggestion;
+
+      setText(result.text);
+      setBufferedChars(result.bufferedChars);
+      setLastAppliedFix(result.appliedFix);
+      setSuggestion(result.suggestion);
+      if (result.appliedFix) {
+        triggerFixFlash();
+      }
+      if (result.undoNotice) {
+        setUndoNotice(result.undoNotice);
+      } else if (result.appliedFix) {
+        setUndoNotice(null);
+      }
+      onAfterChange?.(result.bufferedChars);
+    } catch {
+      textRef.current = nextRaw;
+      setText(nextRaw);
     }
-    onAfterChange?.(result.bufferedChars);
   };
 
   const acceptPill = async () => {
-    if (!suggestion) return;
-    const accepted = await ipcClient.acceptTestFieldSuggestion(text, suggestion);
-    setText(accepted.text);
-    setLastAppliedFix({
-      original: suggestion.original,
-      replacement: suggestion.candidate,
-      appId: "ligature-sandbox",
-      startOffset: suggestion.startOffset,
-      endOffset: suggestion.startOffset + suggestion.candidate.length,
-    });
-    setSuggestion(null);
-    onAfterChange?.(0);
+    const activeSuggestion = suggestionRef.current;
+    if (!activeSuggestion) return;
+    try {
+      const accepted = await ipcClient.acceptTestFieldSuggestion(
+        textRef.current,
+        activeSuggestion,
+      );
+      const appliedFix = {
+        original: activeSuggestion.original,
+        replacement: activeSuggestion.candidate,
+        appId: "ligature-sandbox",
+        startOffset: activeSuggestion.startOffset,
+        endOffset:
+          activeSuggestion.startOffset + activeSuggestion.candidate.length,
+      };
+      textRef.current = accepted.text;
+      lastFixRef.current = appliedFix;
+      suggestionRef.current = null;
+
+      setText(accepted.text);
+      setLastAppliedFix(appliedFix);
+      setSuggestion(null);
+      triggerFixFlash();
+      onAfterChange?.(0);
+    } catch {
+      setSuggestion(null);
+    }
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -77,7 +137,7 @@ export function TestFieldBox({
     }
     justPressedBackspaceRef.current = false;
 
-    if (suggestion) {
+    if (suggestionRef.current) {
       if (event.key === "Tab") {
         event.preventDefault();
         void acceptPill();
@@ -89,7 +149,11 @@ export function TestFieldBox({
   };
 
   return (
-    <div className="card" aria-labelledby="test-field-heading">
+    <div
+      className="card test-field-box"
+      data-just-fixed={justFixed ? "true" : undefined}
+      aria-labelledby="test-field-heading"
+    >
       <div
         style={{
           display: "flex",
@@ -116,6 +180,12 @@ export function TestFieldBox({
           }}
         />
       </div>
+
+      {!enabled && (
+        <div className="notice-banner" role="status" style={{ marginBottom: "0.65rem" }}>
+          <span>Typing assistance is currently paused. Resume above to test live fixes here.</span>
+        </div>
+      )}
 
       <label htmlFor="test-field-input" className="caption" style={{ display: "block", marginBottom: "0.6rem" }}>
         Try typing <span className="mono">teh </span>,{" "}

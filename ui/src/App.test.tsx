@@ -297,4 +297,92 @@ describe("Ligature Paper & Ink UI", () => {
       ).toBeInTheDocument();
     });
   });
+
+  it("enforces switch ARIA semantics, modal Escape/focus restoration, arrow-key nav focus, and reduced-motion Pill", async () => {
+    window.localStorage.setItem("ligature.onboardingDone", "1");
+    render(<App />);
+
+    // 1. ToggleSwitch has aria-checked and NO invalid aria-pressed.
+    const typingSwitch = await screen.findByRole("switch", {
+      name: /Typing assistance/i,
+    });
+    expect(typingSwitch).toHaveAttribute("aria-checked");
+    expect(typingSwitch).not.toHaveAttribute("aria-pressed");
+
+    // 2. Sidebar ArrowDown updates active tab AND moves DOM focus.
+    const homeNav = screen.getByRole("button", { name: "Home & Ledger" });
+    homeNav.focus();
+    fireEvent.keyDown(homeNav, { key: "ArrowDown" });
+    const appsNav = screen.getByRole("button", { name: "Apps" });
+    expect(document.activeElement).toBe(appsNav);
+    expect(screen.getByRole("heading", { name: "Apps" })).toBeInTheDocument();
+
+    // 3. GlassModal closes on Escape immediately and restores focus on close.
+    fireEvent.click(screen.getByRole("button", { name: "Privacy" }));
+    const wipeTrigger = screen.getByRole("button", { name: "Forget everything" });
+    wipeTrigger.focus();
+    fireEvent.click(wipeTrigger);
+    expect(
+      screen.getByRole("dialog", { name: "Forget everything?" }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(
+      screen.queryByRole("dialog", { name: "Forget everything?" }),
+    ).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(wipeTrigger);
+
+    // 4. Pill cancels accept timer on hide and accepts immediately under reduced motion.
+    vi.useFakeTimers();
+    const onAccept = vi.fn();
+    const onDismiss = vi.fn();
+    const { rerender } = render(
+      <Pill
+        candidate="the"
+        visible
+        onAccept={onAccept}
+        onDismiss={onDismiss}
+      />,
+    );
+    fireEvent.keyDown(window, { key: "Tab" });
+    rerender(
+      <Pill
+        candidate="the"
+        visible={false}
+        onAccept={onAccept}
+        onDismiss={onDismiss}
+      />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(onAccept).not.toHaveBeenCalled();
+
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes("prefers-reduced-motion"),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    try {
+      rerender(
+        <Pill
+          candidate="receive"
+          visible
+          onAccept={onAccept}
+          onDismiss={onDismiss}
+        />,
+      );
+      fireEvent.keyDown(window, { key: "Tab" });
+      expect(onAccept).toHaveBeenCalledTimes(1);
+    } finally {
+      window.matchMedia = originalMatchMedia;
+      vi.useRealTimers();
+    }
+  });
 });

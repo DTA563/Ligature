@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
 
 interface ToggleSwitchProps {
   id?: string;
@@ -28,11 +28,13 @@ export function ToggleSwitch({
         type="button"
         role="switch"
         aria-checked={checked}
-        aria-pressed={checked}
         className="toggle-btn"
         onClick={() => onChange(!checked)}
       >
-        {checked ? "On" : "Off"}
+        <span className="toggle-track" aria-hidden="true">
+          <span className="toggle-thumb" />
+        </span>
+        <span>{checked ? "On" : "Off"}</span>
       </button>
     </div>
   );
@@ -56,8 +58,18 @@ export function SegmentedControl<T extends string>({
   options,
   onChange,
 }: SegmentedControlProps<T>) {
+  const activeIndex = Math.max(
+    0,
+    options.findIndex((opt) => opt.value === value),
+  );
+  const segStyle = {
+    "--seg-count": Math.max(1, options.length),
+    "--active-idx": activeIndex,
+  } as CSSProperties;
+
   return (
-    <div className="segmented" role="group" aria-label={label}>
+    <div className="segmented" role="group" aria-label={label} style={segStyle}>
+      <span className="segmented-thumb" aria-hidden="true" />
       {options.map((opt) => {
         const selected = opt.value === value;
         return (
@@ -99,6 +111,62 @@ export function GlassModal({
   onCancel,
   children,
 }: GlassModalProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+
+    openerRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    const dialogEl = dialogRef.current;
+    if (dialogEl) {
+      const firstFocusable = dialogEl.querySelector<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      );
+      (firstFocusable ?? dialogEl).focus();
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCancel();
+        return;
+      }
+
+      if (event.key === "Tab" && dialogRef.current) {
+        const focusables = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusables.length === 0) {
+          event.preventDefault();
+          dialogRef.current.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      if (openerRef.current && openerRef.current.isConnected) {
+        openerRef.current.focus();
+      }
+    };
+  }, [open, onCancel]);
+
   if (!open) return null;
 
   return (
@@ -110,17 +178,13 @@ export function GlassModal({
       }}
     >
       <div
+        ref={dialogRef}
         className="modal-glass"
         role="dialog"
         aria-modal="true"
         aria-labelledby="glass-modal-title"
         aria-describedby="glass-modal-desc"
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            e.preventDefault();
-            onCancel();
-          }
-        }}
+        tabIndex={-1}
       >
         <h2 id="glass-modal-title" className="section-title">
           {title}

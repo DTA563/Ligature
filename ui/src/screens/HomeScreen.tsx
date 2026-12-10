@@ -93,7 +93,7 @@ export function HomeScreen({
       </div>
 
       {showFlyoutPreview && (
-        <div style={{ marginBottom: "1.15rem" }}>
+        <div className="tray-flyout-reveal" style={{ marginBottom: "1.15rem" }}>
           <TrayFlyout
             status={status}
             latestFix={latestFix}
@@ -113,6 +113,7 @@ export function HomeScreen({
 
       <TestFieldBox
         suggestOnlyGlobal={options.suggestOnlyGlobal}
+        enabled={status.enabled}
         onAfterChange={(buffered) => {
           onAfterBufferChange(buffered);
           void onRefreshState();

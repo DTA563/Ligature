@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ContrastView } from "./components/ContrastView";
 import { OnboardingWizard } from "./components/OnboardingWizard";
 import { StandalonePillView } from "./components/Pill";
@@ -136,24 +136,37 @@ export function App() {
   const [words, setWords] = useState<UserWordDto[]>([]);
   const [snippets, setSnippets] = useState<SnippetDto[]>([]);
   const [ledger, setLedger] = useState<LedgerEntryDto[]>([]);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const navRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const optionsChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  const reportError = useCallback((err: unknown) => {
+    const message =
+      err instanceof Error ? err.message : typeof err === "string" ? err : "Unexpected IPC error";
+    setErrorBanner(message);
+  }, []);
 
   const refreshAll = useCallback(async () => {
-    const [nextStatus, nextOptions, nextApps, nextWords, nextSnippets, nextLedger] =
-      await Promise.all([
-        ipcClient.getStatus(),
-        ipcClient.getOptions(),
-        ipcClient.listApps(),
-        ipcClient.listWords(),
-        ipcClient.listSnippets(),
-        ipcClient.getLedger(),
-      ]);
-    setStatus(nextStatus);
-    setOptions(nextOptions);
-    setApps(nextApps);
-    setWords(nextWords);
-    setSnippets(nextSnippets);
-    setLedger(nextLedger);
-  }, []);
+    try {
+      const [nextStatus, nextOptions, nextApps, nextWords, nextSnippets, nextLedger] =
+        await Promise.all([
+          ipcClient.getStatus(),
+          ipcClient.getOptions(),
+          ipcClient.listApps(),
+          ipcClient.listWords(),
+          ipcClient.listSnippets(),
+          ipcClient.getLedger(),
+        ]);
+      setStatus(nextStatus);
+      setOptions(nextOptions);
+      setApps(nextApps);
+      setWords(nextWords);
+      setSnippets(nextSnippets);
+      setLedger(nextLedger);
+    } catch (err) {
+      reportError(err);
+    }
+  }, [reportError]);
 
   useEffect(() => {
     if (view === "pill" || view === "tray" || view === "contrast") {
@@ -164,6 +177,32 @@ export function App() {
     }
     document.body.classList.remove("overlay-transparent");
     void refreshAll();
+    if (!ipcClient.isMockMode()) {
+      void ipcClient
+        .getOnboardingCompleted()
+        .then((done) => setShowOnboarding(!done))
+        .catch(reportError);
+    }
+  }, [view, refreshAll, reportError]);
+
+  useEffect(() => {
+    if (view === "pill" || view === "contrast") return;
+    const onRuntimeSync = () => {
+      void refreshAll();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void refreshAll();
+      }
+    };
+    window.addEventListener("ligature:status", onRuntimeSync);
+    window.addEventListener("focus", onRuntimeSync);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("ligature:status", onRuntimeSync);
+      window.removeEventListener("focus", onRuntimeSync);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [view, refreshAll]);
 
   useEffect(() => {
@@ -177,15 +216,17 @@ export function App() {
   }, [options.theme, options.dyslexiaFont]);
 
   useEffect(() => {
+    // Native Windows desktop registers `Ctrl+Alt+P` globally via Win32 `RegisterHotKey`.
+    if (!ipcClient.isMockMode()) return;
     const onGlobalKey = (event: globalThis.KeyboardEvent) => {
       if (event.ctrlKey && event.altKey && event.key.toLowerCase() === "p") {
         event.preventDefault();
-        void ipcClient.setEnabled(!status.enabled).then(setStatus);
+        void ipcClient.setEnabled(!status.enabled).then(setStatus).catch(reportError);
       }
     };
     window.addEventListener("keydown", onGlobalKey);
     return () => window.removeEventListener("keydown", onGlobalKey);
-  }, [status.enabled]);
+  }, [status.enabled, reportError]);
 
   if (view === "pill") {
     return <StandalonePillView />;
@@ -200,18 +241,33 @@ export function App() {
   const completeOnboarding = () => {
     writeOnboardingDone(true);
     setShowOnboarding(false);
+    void ipcClient.setOnboardingCompleted(true).catch(reportError);
   };
 
-  const handleUpdateOptions = async (next: EngineOptionsDto) => {
-    const updated = await ipcClient.setEngineOptions(next);
-    setOptions(updated);
-    const nextStatus = await ipcClient.getStatus();
-    setStatus(nextStatus);
+  const handleUpdateOptions = (next: EngineOptionsDto): Promise<void> => {
+    const run = optionsChainRef.current.then(async () => {
+      try {
+        const updated = await ipcClient.setEngineOptions(next);
+        setOptions(updated);
+        const nextStatus = await ipcClient.getStatus();
+        setStatus(nextStatus);
+        setErrorBanner(null);
+      } catch (err) {
+        reportError(err);
+      }
+    });
+    optionsChainRef.current = run;
+    return run;
   };
 
   const handleToggleEnabled = async (enabled: boolean) => {
-    const nextStatus = await ipcClient.setEnabled(enabled);
-    setStatus(nextStatus);
+    try {
+      const nextStatus = await ipcClient.setEnabled(enabled);
+      setStatus(nextStatus);
+      setErrorBanner(null);
+    } catch (err) {
+      reportError(err);
+    }
   };
 
   const handleEnableEverywhere = async () => {
@@ -228,6 +284,7 @@ export function App() {
     const delta = event.key === "ArrowDown" ? 1 : -1;
     const nextIndex = (index + delta + NAV_ITEMS.length) % NAV_ITEMS.length;
     setActiveTab(NAV_ITEMS[nextIndex].id);
+    navRefs.current[nextIndex]?.focus();
   };
 
   if (showOnboarding) {
@@ -260,6 +317,9 @@ export function App() {
             {NAV_ITEMS.map((item, idx) => (
               <button
                 key={item.id}
+                ref={(el) => {
+                  navRefs.current[idx] = el;
+                }}
                 type="button"
                 className="nav-item"
                 aria-current={activeTab === item.id ? "page" : undefined}
@@ -288,6 +348,20 @@ export function App() {
       </aside>
 
       <main className="main-pane">
+        {errorBanner && (
+          <div className="notice-banner" role="alert">
+            <span>{errorBanner}</span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setErrorBanner(null)}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        <div key={activeTab} className="screen-stage">
         {activeTab === "home" && (
           <HomeScreen
             status={status}
@@ -295,20 +369,32 @@ export function App() {
             ledger={ledger}
             onToggleEnabled={handleToggleEnabled}
             onToggleLedger={async (enabled) => {
-              const nextLedger = await ipcClient.setLedgerEnabled(enabled);
-              setLedger(nextLedger);
-              const nextStatus = await ipcClient.getStatus();
-              setStatus(nextStatus);
+              try {
+                const nextLedger = await ipcClient.setLedgerEnabled(enabled);
+                setLedger(nextLedger);
+                const nextStatus = await ipcClient.getStatus();
+                setStatus(nextStatus);
+              } catch (err) {
+                reportError(err);
+              }
             }}
             onUndoLedgerEntry={async (id) => {
-              const nextLedger = await ipcClient.undoLedgerEntry(id);
-              setLedger(nextLedger);
+              try {
+                const nextLedger = await ipcClient.undoLedgerEntry(id);
+                setLedger(nextLedger);
+              } catch (err) {
+                reportError(err);
+              }
             }}
             onDisableCurrentApp={async (exe) => {
-              const nextApps = await ipcClient.setMode(exe, "off");
-              setApps(nextApps);
-              const nextStatus = await ipcClient.getStatus();
-              setStatus(nextStatus);
+              try {
+                const nextApps = await ipcClient.setMode(exe, "off");
+                setApps(nextApps);
+                const nextStatus = await ipcClient.getStatus();
+                setStatus(nextStatus);
+              } catch (err) {
+                reportError(err);
+              }
             }}
             onRefreshState={refreshAll}
             onAfterBufferChange={(bufferedChars) => {
@@ -321,16 +407,24 @@ export function App() {
           <AppsScreen
             apps={apps}
             onSetMode={async (exe: string, mode: AppMode) => {
-              const nextApps = await ipcClient.setMode(exe, mode);
-              setApps(nextApps);
-              const nextStatus = await ipcClient.getStatus();
-              setStatus(nextStatus);
+              try {
+                const nextApps = await ipcClient.setMode(exe, mode);
+                setApps(nextApps);
+                const nextStatus = await ipcClient.getStatus();
+                setStatus(nextStatus);
+              } catch (err) {
+                reportError(err);
+              }
             }}
             onRemoveRule={async (exe: string) => {
-              const nextApps = await ipcClient.removeAppRule(exe);
-              setApps(nextApps);
-              const nextStatus = await ipcClient.getStatus();
-              setStatus(nextStatus);
+              try {
+                const nextApps = await ipcClient.removeAppRule(exe);
+                setApps(nextApps);
+                const nextStatus = await ipcClient.getStatus();
+                setStatus(nextStatus);
+              } catch (err) {
+                reportError(err);
+              }
             }}
           />
         )}
@@ -341,24 +435,40 @@ export function App() {
             snippets={snippets}
             options={options}
             onAddWord={async (word) => {
-              const nextWords = await ipcClient.addWord(word, "personal");
-              setWords(nextWords);
-              const nextStatus = await ipcClient.getStatus();
-              setStatus(nextStatus);
+              try {
+                const nextWords = await ipcClient.addWord(word, "personal");
+                setWords(nextWords);
+                const nextStatus = await ipcClient.getStatus();
+                setStatus(nextStatus);
+              } catch (err) {
+                reportError(err);
+              }
             }}
             onRemoveWord={async (word) => {
-              const nextWords = await ipcClient.removeWord(word);
-              setWords(nextWords);
-              const nextStatus = await ipcClient.getStatus();
-              setStatus(nextStatus);
+              try {
+                const nextWords = await ipcClient.removeWord(word);
+                setWords(nextWords);
+                const nextStatus = await ipcClient.getStatus();
+                setStatus(nextStatus);
+              } catch (err) {
+                reportError(err);
+              }
             }}
             onUpsertSnippet={async (snippet) => {
-              const nextSnippets = await ipcClient.upsertSnippet(snippet);
-              setSnippets(nextSnippets);
+              try {
+                const nextSnippets = await ipcClient.upsertSnippet(snippet);
+                setSnippets(nextSnippets);
+              } catch (err) {
+                reportError(err);
+              }
             }}
             onRemoveSnippet={async (trigger) => {
-              const nextSnippets = await ipcClient.removeSnippet(trigger);
-              setSnippets(nextSnippets);
+              try {
+                const nextSnippets = await ipcClient.removeSnippet(trigger);
+                setSnippets(nextSnippets);
+              } catch (err) {
+                reportError(err);
+              }
             }}
             onUpdateOptions={handleUpdateOptions}
           />
@@ -375,16 +485,24 @@ export function App() {
           <PrivacyScreen
             status={status}
             onToggleLedger={async (enabled) => {
-              const nextLedger = await ipcClient.setLedgerEnabled(enabled);
-              setLedger(nextLedger);
-              const nextStatus = await ipcClient.getStatus();
-              setStatus(nextStatus);
+              try {
+                const nextLedger = await ipcClient.setLedgerEnabled(enabled);
+                setLedger(nextLedger);
+                const nextStatus = await ipcClient.getStatus();
+                setStatus(nextStatus);
+              } catch (err) {
+                reportError(err);
+              }
             }}
             onExportSettings={() => ipcClient.exportSettingsJson()}
             onWipeEverything={async () => {
-              await ipcClient.wipeEverything();
-              writeOnboardingDone(false);
-              await refreshAll();
+              try {
+                await ipcClient.wipeEverything();
+                writeOnboardingDone(false);
+                await refreshAll();
+              } catch (err) {
+                reportError(err);
+              }
             }}
           />
         )}
@@ -395,9 +513,11 @@ export function App() {
             onReplayOnboarding={() => {
               writeOnboardingDone(false);
               setShowOnboarding(true);
+              void ipcClient.setOnboardingCompleted(false).catch(reportError);
             }}
           />
         )}
+        </div>
       </main>
     </div>
   );

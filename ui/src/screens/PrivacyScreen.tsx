@@ -21,16 +21,24 @@ export function PrivacyScreen({
   const [wipedNotice, setWipedNotice] = useState(false);
 
   const handleExport = async () => {
-    const data = await onExportSettings();
-    setExportJson(JSON.stringify(data, null, 2));
-    setCopied(false);
+    try {
+      const data = await onExportSettings();
+      setExportJson(JSON.stringify(data, null, 2));
+      setCopied(false);
+    } catch {
+      // Errors surface via App's IPC error banner.
+    }
   };
 
   const handleCopy = async () => {
     if (!exportJson) return;
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(exportJson);
-      setCopied(true);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(exportJson);
+        setCopied(true);
+      }
+    } catch {
+      // Clipboard access may be blocked in restricted contexts.
     }
   };
 

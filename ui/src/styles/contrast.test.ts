@@ -216,6 +216,22 @@ describe("Paper & Ink WCAG 2.1 contrast & offline CSS invariants", () => {
     expect(TOKENS_CSS).not.toMatch(/var\(\s*--ink-3\s*\)/);
   });
 
+  it("enforces WCAG AA hover accent tokens, zero infinite animations, and global reduced motion", () => {
+    const onAccent = parseHexColor(lightVars["--on-accent"]);
+    const indigoHover = parseHexColor(lightVars["--indigo-hover"]);
+    const vermilionHover = parseHexColor(lightVars["--vermilion-hover"]);
+    const darkIndigoHover = parseHexColor(darkVars["--indigo-hover"]);
+    const darkVermilionHover = parseHexColor(darkVars["--vermilion-hover"]);
+
+    expect(contrastRatio(onAccent, indigoHover)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(onAccent, vermilionHover)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(onAccent, darkIndigoHover)).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(onAccent, darkVermilionHover)).toBeGreaterThanOrEqual(4.5);
+
+    expect(TOKENS_CSS).not.toMatch(/animation(?:-iteration-count)?\s*:[^;]*\binfinite\b/i);
+    expect(TOKENS_CSS).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+  });
+
   it("contains zero external http:// or https:// URLs in UI source, CSS, and index.html", () => {
     expect(indexHtml).not.toMatch(/https?:\/\//i);
 

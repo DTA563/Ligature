@@ -26,7 +26,7 @@ export function OnboardingWizard({
         </p>
 
         {step === "consent" ? (
-          <section className="card" aria-labelledby="onboarding-title">
+          <section key="consent" className="card onboarding-step" aria-labelledby="onboarding-title">
             <h1 id="onboarding-title" className="heading">
               I fix small typing mistakes in any app. Here&apos;s exactly what I do — and don&apos;t.
             </h1>
@@ -71,7 +71,7 @@ export function OnboardingWizard({
             </div>
           </section>
         ) : (
-          <div>
+          <div key="sandbox" className="onboarding-step">
             <header style={{ marginBottom: "1rem" }}>
               <h1 className="heading">Try Ligature locally</h1>
               <p className="subtitle">

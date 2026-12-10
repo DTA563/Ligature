@@ -220,13 +220,13 @@ export function DictionaryScreen({
           <ul className="item-list" aria-label="Saved snippets">
             {snippets.map((snippet) => (
               <li key={snippet.trigger} className="item-row">
-                <div>
-                  <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                <div className="item-row-content">
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0.5rem" }}>
                     <span className="mono" style={{ fontWeight: 700 }}>
                       {snippet.trigger}
                     </span>
                     <span aria-hidden="true">→</span>
-                    <span>{snippet.body}</span>
+                    <span className="snippet-row-body">{snippet.body}</span>
                     {snippet.allowVars && <span className="tag">Vars</span>}
                   </div>
                 </div>
