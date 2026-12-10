@@ -23,8 +23,8 @@
       {
         "label": "pill",
         "title": "Ligature Pill",
-        "width": 260,
-        "height": 52,
+        "width": 340,
+        "height": 76,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,

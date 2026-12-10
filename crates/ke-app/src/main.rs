@@ -113,13 +113,17 @@ fn main() {
         return;
     }
 
-    let autocorrect = args.iter().any(|arg| arg == "--autocorrect");
+    let autocorrect_override = if args.iter().any(|arg| arg == "--autocorrect") {
+        Some(true)
+    } else {
+        None
+    };
     let tray_only = args.iter().any(|arg| arg == "--tray-only");
 
     if tray_only {
         #[cfg(windows)]
         {
-            if let Err(err) = ke_app::tray::run_tray_app(autocorrect) {
+            if let Err(err) = ke_app::tray::run_tray_app(autocorrect_override) {
                 eprintln!("[ligature] tray initialization failed: {err}");
                 std::process::exit(1);
             }
@@ -132,7 +136,7 @@ fn main() {
         }
     }
 
-    if let Err(err) = ke_app::tauri_shell::run(autocorrect) {
+    if let Err(err) = ke_app::tauri_shell::run(autocorrect_override) {
         eprintln!("[ligature] desktop shell failed: {err}");
         std::process::exit(1);
     }

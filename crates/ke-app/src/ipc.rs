@@ -232,7 +232,7 @@ impl Default for EngineOptionsDto {
             sentence_capitalisation: true,
             capslock_fix: true,
             double_space_period: false,
-            diacritics_helper: false,
+            diacritics_helper: true,
             theme: ThemeModeDto::System,
             dyslexia_font: false,
             hotkey: String::from("Ctrl+Alt+P"),
@@ -309,6 +309,58 @@ pub struct TestFieldResultDto {
     pub buffered_chars: usize,
 }
 
+/// Metadata tracking the most recent Test field auto-fix for Backspace undo learning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedFixDto {
+    pub original: String,
+    pub replacement: String,
+    pub app_id: String,
+    pub start_offset: usize,
+    pub end_offset: usize,
+}
+
+/// Interactive suggestion payload shown inside the in-app Pill preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestFieldSuggestionDto {
+    pub original: String,
+    pub candidate: String,
+    pub start_offset: usize,
+    pub end_offset: usize,
+}
+
+/// Diff-based Test field evaluation request matching `ui/src/ipc/types.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestFieldInputDto {
+    pub previous_text: String,
+    pub next_text: String,
+    pub key_pressed: Option<String>,
+    pub suggest_only_override: Option<bool>,
+    pub last_applied_fix: Option<AppliedFixDto>,
+}
+
+/// Diff-based Test field evaluation result matching `ui/src/ipc/types.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestFieldEvalResultDto {
+    pub text: String,
+    pub buffered_chars: usize,
+    pub applied_fix: Option<AppliedFixDto>,
+    pub suggestion: Option<TestFieldSuggestionDto>,
+    pub undo_notice: Option<String>,
+    pub undone_word: Option<String>,
+}
+
+/// Result returned when accepting a Test field Pill suggestion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptSuggestionResultDto {
+    pub text: String,
+    pub ledger_updated: bool,
+}
+
 /// Stateful host controller backing all Ligature Tauri IPC commands.
 pub struct AppController {
     store: Box<dyn SettingsStore + Send>,
@@ -358,7 +410,7 @@ impl AppController {
             current_app: None,
             pause_reason: None,
             next_seq: 1,
-            test_word: String::new(),
+            test_word: String::with_capacity(MAX_BUFFER_CHARS * 4),
         }
     }
 
@@ -366,6 +418,62 @@ impl AppController {
     #[must_use]
     pub fn in_memory() -> Self {
         Self::new(Box::new(MemoryStore::new()))
+    }
+
+    /// Returns `true` when first-run onboarding has been completed and persisted.
+    #[must_use]
+    pub fn is_onboarding_completed(&self) -> bool {
+        setting_bool(self.store.as_ref(), "onboarding_completed", false)
+    }
+
+    /// Persists whether first-run onboarding has been completed.
+    pub fn set_onboarding_completed(&mut self, completed: bool) -> Result<(), String> {
+        self.store
+            .set_setting(
+                String::from("onboarding_completed"),
+                String::from(bool_str(completed)),
+            )
+            .map_err(|err| err.to_string())
+    }
+
+    /// Synchronizes global enabled state triggered from tray menu or global hotkey.
+    pub fn sync_enabled_from_runtime(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.engine.on_idle_timeout();
+            zeroize_string(&mut self.test_word);
+        }
+    }
+
+    /// Synchronizes suggest-only mode toggled from tray menu without touching Settings edits.
+    pub fn sync_mode_from_runtime(&mut self, suggest_only_global: bool) {
+        if self.options.suggest_only_global != suggest_only_global {
+            self.options.suggest_only_global = suggest_only_global;
+        }
+    }
+
+    /// Records a live external-app fix or undo into the opt-in RAM-only [`Ledger`].
+    pub fn record_live_fix(
+        &mut self,
+        original: String,
+        replacement: String,
+        app_id: String,
+        kept: bool,
+    ) {
+        if self.ledger.is_enabled() {
+            let kind = if kept {
+                LedgerKind::Kept
+            } else {
+                LedgerKind::Fixed
+            };
+            let _ = self.ledger.record(
+                original,
+                replacement,
+                app_id,
+                kind,
+                String::from("just now"),
+            );
+        }
     }
 
     /// Updates the current foreground executable basename and pause reason reported in [`StatusDto`].
@@ -807,6 +915,305 @@ impl AppController {
         result
     }
 
+    /// Evaluates full-text Test field edits using the live pure-Rust `Engine` (zero disk writes).
+    pub fn eval_test_field(&mut self, input: TestFieldInputDto) -> TestFieldEvalResultDto {
+        const TEST_APP_ID: &str = "ligature-sandbox";
+
+        // 1. Handle immediate Backspace undo right after an applied fix.
+        if let Some(fix) = input.last_applied_fix.as_ref() {
+            let prev_chars = input.previous_text.chars().count();
+            let next_chars = input.next_text.chars().count();
+            let looks_like_backspace = input.key_pressed.as_deref() == Some("Backspace")
+                || (next_chars.saturating_add(1) == prev_chars
+                    && input.previous_text.starts_with(&input.next_text));
+
+            if looks_like_backspace {
+                if let (Some(start_b), Some(end_b)) = (
+                    utf16_offset_to_byte_index(&input.previous_text, fix.start_offset),
+                    utf16_offset_to_byte_index(&input.previous_text, fix.end_offset),
+                ) {
+                    if start_b <= end_b && end_b <= input.previous_text.len() {
+                        let restored = format!(
+                            "{}{}{}",
+                            &input.previous_text[..start_b],
+                            fix.original,
+                            &input.previous_text[end_b..]
+                        );
+                        self.engine
+                            .add_never_correct(Some(TEST_APP_ID), &fix.original);
+                        if self.ledger.is_enabled() {
+                            let _ = self.ledger.record(
+                                fix.original.clone(),
+                                fix.replacement.clone(),
+                                String::from(TEST_APP_ID),
+                                LedgerKind::Kept,
+                                String::from("just now"),
+                            );
+                        }
+                        self.reset_test_engine_buffer();
+                        return TestFieldEvalResultDto {
+                            text: restored,
+                            buffered_chars: 0,
+                            applied_fix: None,
+                            suggestion: None,
+                            undo_notice: Some(format!(
+                                "Got it — I'll leave '{}' alone",
+                                fix.original
+                            )),
+                            undone_word: Some(fix.original.clone()),
+                        };
+                    }
+                }
+            }
+        }
+
+        if !self.enabled {
+            self.reset_test_engine_buffer();
+            return TestFieldEvalResultDto {
+                text: input.next_text,
+                buffered_chars: 0,
+                applied_fix: None,
+                suggestion: None,
+                undo_notice: None,
+                undone_word: None,
+            };
+        }
+
+        let suggest_mode = input
+            .suggest_only_override
+            .unwrap_or(self.options.suggest_only_global);
+
+        let ctx = ContextSnapshot {
+            app_id: String::from(TEST_APP_ID),
+            is_password: false,
+            is_elevated: false,
+            is_ime_composing: false,
+            mode: if suggest_mode {
+                AppMode::SuggestOnly
+            } else {
+                AppMode::Autocorrect
+            },
+        };
+
+        // 2. Check trailing active word (user still typing mid-word).
+        if let Some(word) = extract_trailing_word(&input.next_text) {
+            self.feed_word_into_test_engine(
+                &input.next_text[..input.next_text.len() - word.len()],
+                word,
+                &ctx,
+            );
+            return TestFieldEvalResultDto {
+                text: input.next_text,
+                buffered_chars: self.engine.buffered_chars(),
+                applied_fix: None,
+                suggestion: None,
+                undo_notice: None,
+                undone_word: None,
+            };
+        }
+
+        // 3. Double-space period shortcut (`letter  ` -> `letter. `).
+        if self.options.double_space_period
+            && !suggest_mode
+            && input.next_text.len() == input.previous_text.len() + 1
+            && input.next_text.ends_with("  ")
+            && input.previous_text.ends_with(' ')
+        {
+            let before_spaces = &input.next_text[..input.next_text.len() - 2];
+            if before_spaces
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphabetic)
+            {
+                self.reset_test_engine_buffer();
+                return TestFieldEvalResultDto {
+                    text: format!("{before_spaces}. "),
+                    buffered_chars: 0,
+                    applied_fix: None,
+                    suggestion: None,
+                    undo_notice: None,
+                    undone_word: None,
+                };
+            }
+        }
+
+        // 4. Word boundary reached -> evaluate trailing `<prefix><word><boundary>` via real `Engine`.
+        self.reset_test_engine_buffer();
+        let Some((prefix, word, boundary_ch, trailing_rest)) =
+            extract_trailing_boundary_token(&input.next_text)
+        else {
+            return TestFieldEvalResultDto {
+                text: input.next_text,
+                buffered_chars: 0,
+                applied_fix: None,
+                suggestion: None,
+                undo_notice: None,
+                undone_word: None,
+            };
+        };
+
+        // Ignore purely structural deletions/navigation that ended with an existing boundary.
+        let prev_chars = input.previous_text.chars().count();
+        let next_chars = input.next_text.chars().count();
+        if next_chars <= prev_chars {
+            return TestFieldEvalResultDto {
+                text: input.next_text,
+                buffered_chars: 0,
+                applied_fix: None,
+                suggestion: None,
+                undo_notice: None,
+                undone_word: None,
+            };
+        }
+
+        self.feed_word_into_test_engine(prefix, word, &ctx);
+        let boundary_key = match boundary_ch {
+            ' ' => KeyCode::Space,
+            '\n' => KeyCode::Enter,
+            ch => KeyCode::Char(ch),
+        };
+        let decision = self.send_test_key(boundary_key, &ctx);
+        let start_u16 = utf16_len(prefix);
+        let word_u16 = utf16_len(word);
+        let original_owned = word.to_string();
+
+        match decision {
+            EngineDecision::Suggest(candidate) => TestFieldEvalResultDto {
+                text: input.next_text,
+                buffered_chars: 0,
+                applied_fix: None,
+                suggestion: Some(TestFieldSuggestionDto {
+                    original: original_owned,
+                    candidate,
+                    start_offset: start_u16,
+                    end_offset: start_u16 + word_u16,
+                }),
+                undo_notice: None,
+                undone_word: None,
+            },
+            EngineDecision::Replace(plan) => {
+                let (replacement, kept_boundary) =
+                    if let Some(stripped) = plan.insert_text.strip_suffix(boundary_ch) {
+                        (stripped.to_string(), true)
+                    } else {
+                        (plan.insert_text.clone(), false)
+                    };
+                let updated_text = if kept_boundary {
+                    format!("{prefix}{replacement}{boundary_ch}{trailing_rest}")
+                } else {
+                    format!("{prefix}{replacement}{trailing_rest}")
+                };
+                let replacement_u16 = utf16_len(&replacement);
+
+                if self.ledger.is_enabled() {
+                    let _ = self.ledger.record(
+                        word.to_string(),
+                        replacement.clone(),
+                        String::from(TEST_APP_ID),
+                        LedgerKind::Fixed,
+                        String::from("just now"),
+                    );
+                }
+
+                TestFieldEvalResultDto {
+                    text: updated_text,
+                    buffered_chars: 0,
+                    applied_fix: Some(AppliedFixDto {
+                        original: word.to_string(),
+                        replacement,
+                        app_id: String::from(TEST_APP_ID),
+                        start_offset: start_u16,
+                        end_offset: start_u16 + replacement_u16,
+                    }),
+                    suggestion: None,
+                    undo_notice: None,
+                    undone_word: None,
+                }
+            }
+            EngineDecision::NoOp => TestFieldEvalResultDto {
+                text: input.next_text,
+                buffered_chars: 0,
+                applied_fix: None,
+                suggestion: None,
+                undo_notice: None,
+                undone_word: None,
+            },
+        }
+    }
+
+    /// Accepts a Test field Pill suggestion using UTF-16 code unit offsets and records to RAM-only Ledger.
+    pub fn accept_test_field_suggestion(
+        &mut self,
+        text: String,
+        suggestion: TestFieldSuggestionDto,
+    ) -> AcceptSuggestionResultDto {
+        let next_text = match (
+            utf16_offset_to_byte_index(&text, suggestion.start_offset),
+            utf16_offset_to_byte_index(&text, suggestion.end_offset),
+        ) {
+            (Some(start_b), Some(end_b)) if start_b <= end_b && end_b <= text.len() => {
+                format!(
+                    "{}{}{}",
+                    &text[..start_b],
+                    suggestion.candidate,
+                    &text[end_b..]
+                )
+            }
+            _ => text,
+        };
+
+        let ledger_enabled = self.ledger.is_enabled();
+        if ledger_enabled {
+            let _ = self.ledger.record(
+                suggestion.original,
+                suggestion.candidate,
+                String::from("ligature-sandbox"),
+                LedgerKind::Fixed,
+                String::from("just now"),
+            );
+        }
+
+        AcceptSuggestionResultDto {
+            text: next_text,
+            ledger_updated: ledger_enabled,
+        }
+    }
+
+    fn reset_test_engine_buffer(&mut self) {
+        let ctx = ContextSnapshot::default();
+        let _ = self.send_test_key(KeyCode::FocusLost, &ctx);
+        zeroize_string(&mut self.test_word);
+    }
+
+    fn send_test_key(&mut self, key: KeyCode, ctx: &ContextSnapshot) -> EngineDecision {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.engine.process_event(
+            &KeyEvent {
+                key,
+                modifiers: Modifiers::default(),
+                seq,
+            },
+            ctx,
+        )
+    }
+
+    fn feed_word_into_test_engine(&mut self, prefix: &str, word: &str, ctx: &ContextSnapshot) {
+        self.reset_test_engine_buffer();
+        let trimmed_prefix = prefix.trim_end();
+        let at_sentence_start = trimmed_prefix.is_empty()
+            || trimmed_prefix.ends_with('.')
+            || trimmed_prefix.ends_with('!')
+            || trimmed_prefix.ends_with('?');
+        if at_sentence_start && self.options.sentence_capitalisation {
+            let _ = self.send_test_key(KeyCode::Char('.'), ctx);
+            let _ = self.send_test_key(KeyCode::Space, ctx);
+        }
+        for ch in word.chars() {
+            let _ = self.send_test_key(KeyCode::Char(ch), ctx);
+        }
+    }
+
     const fn effective_mode(&self) -> AppMode {
         if !self.enabled {
             AppMode::Off
@@ -882,7 +1289,7 @@ fn load_options_from_store(store: &dyn SettingsStore) -> EngineOptionsDto {
         sentence_capitalisation: setting_bool(store, "sentence_capitalisation", true),
         capslock_fix: setting_bool(store, "capslock_fix", true),
         double_space_period: setting_bool(store, "double_space_period", false),
-        diacritics_helper: setting_bool(store, "diacritics_helper", false),
+        diacritics_helper: setting_bool(store, "diacritics_helper", true),
         theme: ThemeModeDto::from_setting_str(theme_raw.as_deref()),
         dyslexia_font: setting_bool(store, "dyslexia_font", false),
         hotkey,
@@ -935,6 +1342,91 @@ fn persist_options(
     )?;
     store.set_setting(String::from("hotkey"), options.hotkey.clone())?;
     Ok(())
+}
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+fn utf16_offset_to_byte_index(s: &str, utf16_offset: usize) -> Option<usize> {
+    if utf16_offset == 0 {
+        return Some(0);
+    }
+    let mut acc = 0_usize;
+    for (byte_idx, ch) in s.char_indices() {
+        if acc == utf16_offset {
+            return Some(byte_idx);
+        }
+        acc = acc.saturating_add(ch.len_utf16());
+    }
+    if acc == utf16_offset {
+        Some(s.len())
+    } else {
+        None
+    }
+}
+
+fn extract_trailing_word(text: &str) -> Option<&str> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut start = text.len();
+    for (idx, ch) in text.char_indices().rev() {
+        if ch.is_whitespace()
+            || matches!(
+                ch,
+                '.' | ',' | '!' | '?' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\''
+            )
+        {
+            break;
+        }
+        start = idx;
+    }
+    if start < text.len() {
+        Some(&text[start..])
+    } else {
+        None
+    }
+}
+
+fn extract_trailing_boundary_token(text: &str) -> Option<(&str, &str, char, &str)> {
+    // Strip any trailing whitespace/punctuation sequence except the first boundary delimiter after the word.
+    let mut boundary_start = text.len();
+    for (idx, ch) in text.char_indices().rev() {
+        if ch.is_whitespace() || is_boundary_punct(ch) {
+            boundary_start = idx;
+        } else {
+            break;
+        }
+    }
+    if boundary_start == text.len() || boundary_start == 0 {
+        return None;
+    }
+
+    let word_and_prefix = &text[..boundary_start];
+    let boundaries = &text[boundary_start..];
+    let mut boundary_chars = boundaries.char_indices();
+    let (_, boundary_ch) = boundary_chars.next()?;
+    let rest_start = boundary_chars
+        .next()
+        .map(|(i, _)| i)
+        .unwrap_or(boundaries.len());
+    let trailing_rest = &boundaries[rest_start..];
+
+    let mut word_start = word_and_prefix.len();
+    for (idx, ch) in word_and_prefix.char_indices().rev() {
+        if ch.is_whitespace() {
+            break;
+        }
+        word_start = idx;
+    }
+    if word_start >= word_and_prefix.len() {
+        return None;
+    }
+
+    let prefix = &word_and_prefix[..word_start];
+    let word = &word_and_prefix[word_start..];
+    Some((prefix, word, boundary_ch, trailing_rest))
 }
 
 fn build_engine(store: &dyn SettingsStore, options: &EngineOptionsDto) -> Engine {
@@ -1172,5 +1664,76 @@ mod tests {
             .is_ok());
         assert!(ctrl.remove_snippet("brb").is_ok());
         assert!(ctrl.list_snippets().is_ok_and(|v| v.is_empty()));
+    }
+
+    #[test]
+    fn diff_test_field_fixes_suggests_and_undoes_without_writing_store() {
+        let mut ctrl = AppController::in_memory();
+        assert!(!ctrl.is_onboarding_completed());
+        assert!(ctrl.set_onboarding_completed(true).is_ok());
+        assert!(ctrl.is_onboarding_completed());
+        assert!(ctrl.set_ledger_enabled(true));
+
+        let typing = ctrl.eval_test_field(TestFieldInputDto {
+            previous_text: String::from("te"),
+            next_text: String::from("teh"),
+            key_pressed: None,
+            suggest_only_override: Some(false),
+            last_applied_fix: None,
+        });
+        assert_eq!(typing.buffered_chars, 3);
+
+        let fixed = ctrl.eval_test_field(TestFieldInputDto {
+            previous_text: String::from("ok teh"),
+            next_text: String::from("ok teh "),
+            key_pressed: None,
+            suggest_only_override: Some(false),
+            last_applied_fix: None,
+        });
+        assert_eq!(fixed.text, "ok the ");
+        assert_eq!(fixed.buffered_chars, 0);
+        let applied = match fixed.applied_fix.clone() {
+            Some(v) => v,
+            None => panic!("expected applied_fix"),
+        };
+        assert_eq!(applied.original, "teh");
+        assert_eq!(applied.replacement, "the");
+
+        let undone = ctrl.eval_test_field(TestFieldInputDto {
+            previous_text: String::from("ok the "),
+            next_text: String::from("ok the"),
+            key_pressed: Some(String::from("Backspace")),
+            suggest_only_override: Some(false),
+            last_applied_fix: Some(applied),
+        });
+        assert_eq!(undone.text, "ok teh ");
+        assert!(undone.undo_notice.is_some());
+
+        // Diacritic boundary replacement (`o.` -> `ọ`, consumes dot).
+        let diacritic = ctrl.eval_test_field(TestFieldInputDto {
+            previous_text: String::from("ok o"),
+            next_text: String::from("ok o."),
+            key_pressed: None,
+            suggest_only_override: Some(false),
+            last_applied_fix: None,
+        });
+        assert_eq!(diacritic.text, "ok ọ");
+
+        // SuggestOnly + accept UTF-16 offset round trip.
+        let suggest = ctrl.eval_test_field(TestFieldInputDto {
+            previous_text: String::from("ok dont"),
+            next_text: String::from("ok dont "),
+            key_pressed: None,
+            suggest_only_override: Some(true),
+            last_applied_fix: None,
+        });
+        let sugg = match suggest.suggestion {
+            Some(v) => v,
+            None => panic!("expected Pill suggestion"),
+        };
+        assert_eq!(sugg.candidate, "don't");
+        let accepted = ctrl.accept_test_field_suggestion(suggest.text, sugg);
+        assert_eq!(accepted.text, "ok don't ");
+        assert!(accepted.ledger_updated);
     }
 }

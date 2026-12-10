@@ -136,12 +136,15 @@ fn clear_entry(entry: &mut LedgerEntry) {
     zeroize_string(&mut entry.timestamp_label);
 }
 
-/// Overwrites an owned `String`'s buffer in-place before clearing its length.
+/// Overwrites an owned `String`'s UTF-8 buffer in-place using volatile writes before clearing its length.
 pub(crate) fn zeroize_string(s: &mut String) {
-    let byte_len = s.len();
-    s.clear();
-    for _ in 0..byte_len {
-        s.push('\0');
+    // SAFETY: `s.as_bytes_mut()` exposes valid initialized bytes; writing `0` maintains valid ASCII UTF-8
+    // until `s.clear()` sets length to 0, and `write_volatile` prevents dead-store elimination.
+    unsafe {
+        let bytes = s.as_bytes_mut();
+        for byte in bytes {
+            std::ptr::write_volatile(byte, 0);
+        }
     }
     compiler_fence(Ordering::SeqCst);
     s.clear();

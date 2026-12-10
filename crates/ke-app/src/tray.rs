@@ -9,7 +9,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ke_core::{AppMode, Engine, EngineConfig, EngineDecision, SnippetDef, Strength};
+use ke_core::{
+    AppMode, Engine, EngineConfig, EngineDecision, KeyCode, SnippetDef, Strength, MAX_BUFFER_CHARS,
+};
 use ke_input::policy::PauseReason;
 use ke_input::queue::{HookSharedState, MetricsSnapshot};
 use ke_input::windows::watchdog::WatchdogHealth;
@@ -18,6 +20,7 @@ use ke_input::InputBackend;
 use ke_store::{AppRule, SettingsStore};
 
 use crate::ipc::open_local_store;
+use crate::ledger::zeroize_string;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -52,11 +55,37 @@ const MENU_APP_SET_AUTOCORRECT: usize = 1005;
 const MENU_APP_SET_SUGGEST: usize = 1006;
 const MENU_OPEN_SETTINGS: usize = 1007;
 
-/// Optional host callbacks invoked by the Win32 tray menu.
+/// Runtime status delta emitted from the tray/observer thread to the Tauri host controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeSyncEvent {
+    pub enabled: bool,
+    pub autocorrect_enabled: bool,
+    pub suggest_only_global: bool,
+    pub current_app: Option<String>,
+    pub pause_reason: Option<String>,
+}
+
+/// Live suggestion pill update emitted from the observer thread to the floating Pill window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PillEventPayload {
+    pub visible: bool,
+    pub candidate: String,
+    pub fg_hwnd: isize,
+    pub focus_hwnd: isize,
+    pub suggest_mode: bool,
+}
+
+/// Callback type notified when a live external-app fix or undo occurs.
+pub type LiveFixCallback = Arc<dyn Fn(String, String, String, bool) + Send + Sync>;
+
+/// Optional host callbacks invoked by the Win32 tray and observer threads.
 #[derive(Default, Clone)]
 pub struct TrayHooks {
     pub on_open_settings: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_quit: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub on_status_changed: Option<Arc<dyn Fn(RuntimeSyncEvent) + Send + Sync>>,
+    pub on_live_fix: Option<LiveFixCallback>,
+    pub on_pill_update: Option<Arc<dyn Fn(PillEventPayload) + Send + Sync>>,
 }
 
 const STATE_ACTIVE_OBSERVE: u8 = 0;
@@ -84,8 +113,10 @@ impl Default for TrayContextInfo {
 static TRAY_STATE: AtomicU8 = AtomicU8::new(STATE_PAUSED);
 static AUTOCORRECT_ENABLED: AtomicBool = AtomicBool::new(false);
 static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
+static TRAY_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SHARED_METRICS: std::sync::OnceLock<Arc<HookSharedState>> = std::sync::OnceLock::new();
-static CMD_TX: std::sync::OnceLock<mpsc::Sender<ObserverCommand>> = std::sync::OnceLock::new();
+static CMD_TX: std::sync::OnceLock<Mutex<Option<mpsc::Sender<ObserverCommand>>>> =
+    std::sync::OnceLock::new();
 static TRAY_CTX: std::sync::OnceLock<Mutex<TrayContextInfo>> = std::sync::OnceLock::new();
 static TRAY_HOOKS: std::sync::OnceLock<Mutex<Option<TrayHooks>>> = std::sync::OnceLock::new();
 
@@ -93,6 +124,9 @@ static TRAY_HOOKS: std::sync::OnceLock<Mutex<Option<TrayHooks>>> = std::sync::On
 enum ObserverCommand {
     TogglePause,
     ToggleAutocorrect,
+    SetEnabled(bool),
+    SetAutocorrect(bool),
+    ReloadFromStore,
     SetAppRule { exe: String, mode: AppMode },
     Quit,
 }
@@ -211,8 +245,54 @@ fn invoke_quit_hook() {
     }
 }
 
+fn invoke_status_hook(event: RuntimeSyncEvent) {
+    let cb = TRAY_HOOKS
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.as_ref().and_then(|h| h.on_status_changed.clone()));
+    if let Some(cb) = cb {
+        cb(event);
+    }
+}
+
+fn invoke_live_fix_hook(original: String, replacement: String, app_id: String, kept: bool) {
+    let cb = TRAY_HOOKS
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.as_ref().and_then(|h| h.on_live_fix.clone()));
+    if let Some(cb) = cb {
+        cb(original, replacement, app_id, kept);
+    }
+}
+
+fn invoke_pill_hook(payload: PillEventPayload) {
+    let cb = TRAY_HOOKS
+        .get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.as_ref().and_then(|h| h.on_pill_update.clone()));
+    if let Some(cb) = cb {
+        cb(payload);
+    }
+}
+
+/// Signals the running observer loop to reload options, dictionary, snippets, and app rules from disk.
+pub fn notify_observer_reload() {
+    send_command(ObserverCommand::ReloadFromStore);
+}
+
+/// Synchronizes global pause/enable state from Settings to the running observer loop.
+pub fn notify_observer_set_enabled(enabled: bool) {
+    send_command(ObserverCommand::SetEnabled(enabled));
+}
+
+/// Synchronizes autocorrect vs suggest-only mode from Settings to the running observer loop.
+pub fn notify_observer_set_autocorrect(autocorrect: bool) {
+    send_command(ObserverCommand::SetAutocorrect(autocorrect));
+}
+
 /// Signals an active Win32 tray loop (e.g. during Tauri shell shutdown) to exit cleanly.
 pub fn request_tray_shutdown() {
+    TRAY_SHUTDOWN_REQUESTED.store(true, Ordering::Release);
     let hwnd_raw = TRAY_HWND.load(Ordering::Acquire);
     if hwnd_raw != 0 {
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
@@ -300,8 +380,12 @@ fn show_context_menu(hwnd: HWND) {
 }
 
 fn send_command(cmd: ObserverCommand) {
-    if let Some(tx) = CMD_TX.get() {
-        let _ = tx.send(cmd);
+    if let Some(lock) = CMD_TX.get() {
+        if let Ok(guard) = lock.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(cmd);
+            }
+        }
     }
 }
 
@@ -366,6 +450,7 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            TRAY_HWND.store(0, Ordering::Release);
             // SAFETY: Cleaning up timer and exiting UI message loop cleanly.
             unsafe {
                 let _ = KillTimer(hwnd, TIMER_TOOLTIP_ID);
@@ -421,7 +506,7 @@ fn build_engine_from_store(store: &dyn SettingsStore) -> Engine {
         sentence_capitalisation: setting_bool(store, "sentence_capitalisation", true),
         capslock_fix: setting_bool(store, "capslock_fix", true),
         double_space_period: setting_bool(store, "double_space_period", false),
-        diacritics_helper: setting_bool(store, "diacritics_helper", false),
+        diacritics_helper: setting_bool(store, "diacritics_helper", true),
     };
 
     let mut engine = Engine::with_config(config);
@@ -455,12 +540,16 @@ fn is_self_executable(exe: &str) -> bool {
 }
 
 /// Runs the Windows tray + `Ctrl+Alt+P` hotkey + context-aware engine loop without WebView2.
-pub fn run_tray_app(initial_autocorrect: bool) -> Result<(), String> {
-    run_tray_app_with_hooks(initial_autocorrect, TrayHooks::default())
+pub fn run_tray_app(initial_autocorrect_override: Option<bool>) -> Result<(), String> {
+    run_tray_app_with_hooks(initial_autocorrect_override, TrayHooks::default())
 }
 
 /// Runs the Windows tray + `Ctrl+Alt+P` hotkey + context-aware engine loop with optional host callbacks.
-pub fn run_tray_app_with_hooks(initial_autocorrect: bool, hooks: TrayHooks) -> Result<(), String> {
+pub fn run_tray_app_with_hooks(
+    initial_autocorrect_override: Option<bool>,
+    hooks: TrayHooks,
+) -> Result<(), String> {
+    TRAY_SHUTDOWN_REQUESTED.store(false, Ordering::Release);
     let hooks_lock = TRAY_HOOKS.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = hooks_lock.lock() {
         *guard = Some(hooks);
@@ -469,10 +558,12 @@ pub fn run_tray_app_with_hooks(initial_autocorrect: bool, hooks: TrayHooks) -> R
     let shared = Arc::new(HookSharedState::new());
     let _ = SHARED_METRICS.set(Arc::clone(&shared));
     let _ = TRAY_CTX.set(Mutex::new(TrayContextInfo::default()));
-    AUTOCORRECT_ENABLED.store(initial_autocorrect, Ordering::Release);
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<ObserverCommand>();
-    let _ = CMD_TX.set(cmd_tx);
+    let cmd_slot = CMD_TX.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cmd_slot.lock() {
+        *guard = Some(cmd_tx);
+    }
 
     // SAFETY: `GetModuleHandleW(None)` retrieves the current process module.
     let hinstance = unsafe { GetModuleHandleW(None) }
@@ -523,7 +614,7 @@ pub fn run_tray_app_with_hooks(initial_autocorrect: bool, hooks: TrayHooks) -> R
     }
     .is_ok();
 
-    let initial_tip = if initial_autocorrect {
+    let initial_tip = if initial_autocorrect_override.unwrap_or(true) {
         "Ligature — Autocorrect (0 fixes)"
     } else {
         "Ligature — Observe (0 keys)"
@@ -558,30 +649,79 @@ pub fn run_tray_app_with_hooks(initial_autocorrect: bool, hooks: TrayHooks) -> R
     let running = Arc::new(AtomicBool::new(true));
     let observer_running = Arc::clone(&running);
 
+    if TRAY_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        TRAY_HWND.store(0, Ordering::Release);
+        return Ok(());
+    }
+
     let observer = thread::Builder::new()
         .name(String::from("ligature-observer"))
         .spawn(move || {
             let mut store = open_local_store();
+            let start_enabled = setting_bool(store.as_ref(), "engine_enabled", true);
+            let mut suggest_only_global =
+                setting_bool(store.as_ref(), "suggest_only_global", false);
+            let start_autocorrect = initial_autocorrect_override.unwrap_or(!suggest_only_global);
+            AUTOCORRECT_ENABLED.store(start_autocorrect, Ordering::Release);
+
             let mut backend = WindowsInputBackend::new(Arc::clone(&shared));
-            backend.set_autocorrect_enabled(initial_autocorrect);
+            backend.set_autocorrect_enabled(start_autocorrect);
             backend.set_app_rules(load_app_rules_map(store.as_ref()));
             let mut engine = build_engine_from_store(store.as_ref());
             let mut last_logged = shared.snapshot();
             let mut last_log_time = Instant::now();
             let mut last_activity = Instant::now();
             let mut last_pause_reason = None;
+            let mut last_external_exe: Option<String> = None;
             let mut watchdog_ticks = 0_u32;
+            let mut recent_word = String::with_capacity(MAX_BUFFER_CHARS * 4);
+            let mut last_live_fix: Option<(String, String, String)> = None;
+            let mut active_pill: Option<(isize, Instant)> = None;
 
-            if backend.start_observing().is_ok() {
-                TRAY_STATE.store(
-                    active_state(backend.is_autocorrect_enabled()),
-                    Ordering::Release,
-                );
+            if start_enabled {
+                if backend.start_observing().is_ok() {
+                    TRAY_STATE.store(
+                        active_state(backend.is_autocorrect_enabled()),
+                        Ordering::Release,
+                    );
+                } else {
+                    TRAY_STATE.store(STATE_FAIL_OPEN, Ordering::Release);
+                }
             } else {
-                TRAY_STATE.store(STATE_FAIL_OPEN, Ordering::Release);
+                TRAY_STATE.store(STATE_PAUSED, Ordering::Release);
             }
             print_metrics(TRAY_STATE.load(Ordering::Acquire), shared.snapshot());
             notify_tray(hwnd_raw);
+            invoke_status_hook(RuntimeSyncEvent {
+                enabled: backend.is_observing(),
+                autocorrect_enabled: backend.is_autocorrect_enabled(),
+                suggest_only_global,
+                current_app: None,
+                pause_reason: None,
+            });
+
+            let emit_status = |backend_ref: &WindowsInputBackend, suggest_only: bool| {
+                let ctx_info = current_tray_context();
+                invoke_status_hook(RuntimeSyncEvent {
+                    enabled: backend_ref.is_observing(),
+                    autocorrect_enabled: backend_ref.is_autocorrect_enabled(),
+                    suggest_only_global: suggest_only,
+                    current_app: ctx_info.last_external_exe,
+                    pause_reason: ctx_info.pause_reason.map(|r| r.label().to_string()),
+                });
+            };
+
+            let dismiss_pill = |slot: &mut Option<(isize, Instant)>| {
+                if slot.take().is_some() {
+                    invoke_pill_hook(PillEventPayload {
+                        visible: false,
+                        candidate: String::new(),
+                        fg_hwnd: 0,
+                        focus_hwnd: 0,
+                        suggest_mode: false,
+                    });
+                }
+            };
 
             while observer_running.load(Ordering::Acquire) {
                 while let Ok(cmd) = cmd_rx.try_recv() {
@@ -590,6 +730,7 @@ pub fn run_tray_app_with_hooks(initial_autocorrect: bool, hooks: TrayHooks) -> R
                             if backend.is_observing() {
                                 backend.stop_observing();
                                 TRAY_STATE.store(STATE_PAUSED, Ordering::Release);
+                                dismiss_pill(&mut active_pill);
                             } else if backend.start_observing().is_ok() {
                                 TRAY_STATE.store(
                                     active_state(backend.is_autocorrect_enabled()),
@@ -598,11 +739,46 @@ pub fn run_tray_app_with_hooks(initial_autocorrect: bool, hooks: TrayHooks) -> R
                             } else {
                                 TRAY_STATE.store(STATE_FAIL_OPEN, Ordering::Release);
                             }
+                            let _ = store.set_setting(
+                                String::from("engine_enabled"),
+                                String::from(if backend.is_observing() {
+                                    "true"
+                                } else {
+                                    "false"
+                                }),
+                            );
                             print_metrics(TRAY_STATE.load(Ordering::Acquire), backend.metrics());
                             notify_tray(hwnd_raw);
+                            emit_status(&backend, suggest_only_global);
+                        }
+                        ObserverCommand::SetEnabled(enabled) => {
+                            if enabled && !backend.is_observing() {
+                                if backend.start_observing().is_ok() {
+                                    TRAY_STATE.store(
+                                        active_state(backend.is_autocorrect_enabled()),
+                                        Ordering::Release,
+                                    );
+                                } else {
+                                    TRAY_STATE.store(STATE_FAIL_OPEN, Ordering::Release);
+                                }
+                            } else if !enabled && backend.is_observing() {
+                                backend.stop_observing();
+                                TRAY_STATE.store(STATE_PAUSED, Ordering::Release);
+                                dismiss_pill(&mut active_pill);
+                                zeroize_string(&mut recent_word);
+                                last_live_fix = None;
+                            }
+                            print_metrics(TRAY_STATE.load(Ordering::Acquire), backend.metrics());
+                            notify_tray(hwnd_raw);
+                            emit_status(&backend, suggest_only_global);
                         }
                         ObserverCommand::ToggleAutocorrect => {
                             let next = !backend.is_autocorrect_enabled();
+                            suggest_only_global = !next;
+                            let _ = store.set_setting(
+                                String::from("suggest_only_global"),
+                                String::from(if suggest_only_global { "true" } else { "false" }),
+                            );
                             backend.set_autocorrect_enabled(next);
                             AUTOCORRECT_ENABLED.store(next, Ordering::Release);
                             if backend.is_observing() {
@@ -610,6 +786,35 @@ pub fn run_tray_app_with_hooks(initial_autocorrect: bool, hooks: TrayHooks) -> R
                             }
                             print_metrics(TRAY_STATE.load(Ordering::Acquire), backend.metrics());
                             notify_tray(hwnd_raw);
+                            emit_status(&backend, suggest_only_global);
+                        }
+                        ObserverCommand::SetAutocorrect(next) => {
+                            suggest_only_global = !next;
+                            backend.set_autocorrect_enabled(next);
+                            AUTOCORRECT_ENABLED.store(next, Ordering::Release);
+                            if backend.is_observing() {
+                                TRAY_STATE.store(active_state(next), Ordering::Release);
+                            }
+                            print_metrics(TRAY_STATE.load(Ordering::Acquire), backend.metrics());
+                            notify_tray(hwnd_raw);
+                            emit_status(&backend, suggest_only_global);
+                        }
+                        ObserverCommand::ReloadFromStore => {
+                            backend.set_app_rules(load_app_rules_map(store.as_ref()));
+                            suggest_only_global =
+                                setting_bool(store.as_ref(), "suggest_only_global", false);
+                            let next_auto = !suggest_only_global;
+                            backend.set_autocorrect_enabled(next_auto);
+                            AUTOCORRECT_ENABLED.store(next_auto, Ordering::Release);
+                            if backend.is_observing() {
+                                TRAY_STATE.store(active_state(next_auto), Ordering::Release);
+                            }
+                            engine = build_engine_from_store(store.as_ref());
+                            zeroize_string(&mut recent_word);
+                            last_live_fix = None;
+                            dismiss_pill(&mut active_pill);
+                            notify_tray(hwnd_raw);
+                            emit_status(&backend, suggest_only_global);
                         }
                         ObserverCommand::SetAppRule { exe, mode } => {
                             let _ = store.upsert_app_rule(AppRule {
@@ -618,6 +823,7 @@ pub fn run_tray_app_with_hooks(initial_autocorrect: bool, hooks: TrayHooks) -> R
                             });
                             backend.set_app_rule(exe, mode);
                             notify_tray(hwnd_raw);
+                            emit_status(&backend, suggest_only_global);
                         }
                         ObserverCommand::Quit => {
                             observer_running.store(false, Ordering::Release);
@@ -634,17 +840,123 @@ pub fn run_tray_app_with_hooks(initial_autocorrect: bool, hooks: TrayHooks) -> R
                     while let Some(ev) = backend.next_event() {
                         last_activity = Instant::now();
                         let ctx = backend.context();
-                        if let EngineDecision::Replace(plan) = engine.process_event(&ev, &ctx) {
-                            let _ = backend.inject(&plan);
+                        let is_backspace = matches!(ev.key, KeyCode::Backspace);
+
+                        let mut boundary_ch: Option<char> = None;
+                        match &ev.key {
+                            KeyCode::Char(ch)
+                                if !matches!(*ch, '.' | ',' | ';' | ':' | '!' | '?' | ')') =>
+                            {
+                                last_live_fix = None;
+                                dismiss_pill(&mut active_pill);
+                                if recent_word.chars().count() < MAX_BUFFER_CHARS {
+                                    recent_word.push(*ch);
+                                } else {
+                                    zeroize_string(&mut recent_word);
+                                }
+                            }
+                            KeyCode::Char(ch) => {
+                                boundary_ch = Some(*ch);
+                            }
+                            KeyCode::Space => {
+                                boundary_ch = Some(' ');
+                            }
+                            KeyCode::Enter => {
+                                boundary_ch = Some('\n');
+                            }
+                            KeyCode::Escape
+                            | KeyCode::Tab
+                            | KeyCode::Navigation
+                            | KeyCode::FocusLost => {
+                                zeroize_string(&mut recent_word);
+                                last_live_fix = None;
+                                dismiss_pill(&mut active_pill);
+                            }
+                            KeyCode::Backspace => {}
+                        }
+
+                        match engine.process_event(&ev, &ctx) {
+                            EngineDecision::Replace(plan) => {
+                                if backend.inject(&plan).is_err() {
+                                    engine.abandon_last_fix();
+                                    zeroize_string(&mut recent_word);
+                                    last_live_fix = None;
+                                } else if is_backspace {
+                                    if let Some((orig, repl, app)) = last_live_fix.take() {
+                                        invoke_live_fix_hook(orig, repl, app, true);
+                                    }
+                                    zeroize_string(&mut recent_word);
+                                    dismiss_pill(&mut active_pill);
+                                } else {
+                                    let original = std::mem::take(&mut recent_word);
+                                    if !original.is_empty() {
+                                        let replacement = match boundary_ch {
+                                            Some(b) => plan
+                                                .insert_text
+                                                .strip_suffix(b)
+                                                .unwrap_or(&plan.insert_text)
+                                                .to_string(),
+                                            None => plan.insert_text.clone(),
+                                        };
+                                        last_live_fix = Some((
+                                            original.clone(),
+                                            replacement.clone(),
+                                            ctx.app_id.clone(),
+                                        ));
+                                        invoke_live_fix_hook(
+                                            original,
+                                            replacement,
+                                            ctx.app_id,
+                                            false,
+                                        );
+                                    }
+                                    dismiss_pill(&mut active_pill);
+                                }
+                            }
+                            EngineDecision::Suggest(candidate) => {
+                                zeroize_string(&mut recent_word);
+                                last_live_fix = None;
+                                let (fg_hwnd, focus_hwnd) = backend.active_hwnds();
+                                active_pill = Some((fg_hwnd, Instant::now()));
+                                invoke_pill_hook(PillEventPayload {
+                                    visible: true,
+                                    candidate,
+                                    fg_hwnd,
+                                    focus_hwnd,
+                                    suggest_mode: true,
+                                });
+                            }
+                            EngineDecision::NoOp => {
+                                if boundary_ch.is_some() {
+                                    zeroize_string(&mut recent_word);
+                                    dismiss_pill(&mut active_pill);
+                                } else if is_backspace {
+                                    last_live_fix = None;
+                                    let _ = recent_word.pop();
+                                    dismiss_pill(&mut active_pill);
+                                }
+                            }
                         }
                     }
 
                     let resolved = backend.resolved_context();
+                    let (cur_fg, _) = backend.active_hwnds();
+                    if let Some((pill_fg, shown_at)) = active_pill {
+                        if shown_at.elapsed() >= Duration::from_secs(2) || cur_fg != pill_fg {
+                            dismiss_pill(&mut active_pill);
+                        }
+                    }
+
+                    let mut context_changed = false;
                     if let Some(lock) = TRAY_CTX.get() {
                         if let Ok(mut guard) = lock.lock() {
                             guard.pause_reason = resolved.pause_reason;
                             if let Some(exe) = resolved.exe_name {
                                 if !is_self_executable(&exe) {
+                                    if last_external_exe.as_deref() != Some(exe.as_str()) {
+                                        last_external_exe = Some(exe.clone());
+                                        context_changed = true;
+                                    }
                                     guard.last_external_exe = Some(exe);
                                     guard.last_external_mode = resolved.snapshot.mode;
                                 }
@@ -654,12 +966,17 @@ pub fn run_tray_app_with_hooks(initial_autocorrect: bool, hooks: TrayHooks) -> R
                     if resolved.pause_reason != last_pause_reason {
                         last_pause_reason = resolved.pause_reason;
                         notify_tray(hwnd_raw);
+                        context_changed = true;
+                    }
+                    if context_changed {
+                        emit_status(&backend, suggest_only_global);
                     }
 
                     if engine.buffered_chars() > 0
                         && last_activity.elapsed() >= Duration::from_secs(5)
                     {
                         engine.on_idle_timeout();
+                        zeroize_string(&mut recent_word);
                     }
 
                     watchdog_ticks = watchdog_ticks.wrapping_add(1);
@@ -669,6 +986,8 @@ pub fn run_tray_app_with_hooks(initial_autocorrect: bool, hooks: TrayHooks) -> R
                         TRAY_STATE.store(STATE_FAIL_OPEN, Ordering::Release);
                         print_metrics(STATE_FAIL_OPEN, backend.metrics());
                         notify_tray(hwnd_raw);
+                        dismiss_pill(&mut active_pill);
+                        emit_status(&backend, suggest_only_global);
                     }
                 }
 
@@ -682,6 +1001,8 @@ pub fn run_tray_app_with_hooks(initial_autocorrect: bool, hooks: TrayHooks) -> R
                 thread::sleep(Duration::from_millis(10));
             }
 
+            zeroize_string(&mut recent_word);
+            dismiss_pill(&mut active_pill);
             backend.stop_observing();
         })
         .map_err(|err| format!("failed to spawn observer thread: {err}"))?;
