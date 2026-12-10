@@ -114,6 +114,7 @@ pub fn apply_case_like(typed: &str, replacement: &str) -> String {
 
     let typed_chars: Vec<char> = typed.chars().collect();
     if typed_chars.len() >= 2
+        && typed_chars.iter().any(|c| c.is_alphabetic())
         && typed_chars
             .iter()
             .filter(|c| c.is_alphabetic())

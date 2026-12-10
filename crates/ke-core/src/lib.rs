@@ -229,10 +229,15 @@ impl WordBuffer {
         self.slots[..self.len].iter().collect()
     }
 
-    /// Overwrites all buffered slots with `'\0'` and resets state.
+    /// Overwrites all buffered slots with `'\0'` using volatile writes and resets state.
     pub fn clear(&mut self) {
-        self.slots.fill('\0');
-        // Prevent dead-store elimination of the zeroisation write in release builds.
+        for slot in &mut self.slots {
+            // SAFETY: `slot` is a valid, aligned, mutable reference inside `self.slots`.
+            // `write_volatile` prevents dead-store elimination even under LTO.
+            unsafe {
+                std::ptr::write_volatile(slot, '\0');
+            }
+        }
         compiler_fence(Ordering::SeqCst);
         self.len = 0;
         self.overflowed = false;
@@ -366,6 +371,11 @@ impl Engine {
         self.last_was_word_space = false;
     }
 
+    /// Clears the pending Backspace-undo fix (e.g. if `SendInput` injection aborted).
+    pub fn abandon_last_fix(&mut self) {
+        self.last_fix = None;
+    }
+
     /// Clears all session-learned "never correct" overrides.
     pub fn clear_session_learning(&mut self) {
         self.session_never_correct.clear();
@@ -393,6 +403,7 @@ impl Engine {
             KeyCode::Escape | KeyCode::Tab | KeyCode::Navigation => {
                 self.buffer.clear();
                 self.last_fix = None;
+                self.at_sentence_start = false;
                 self.pending_sentence_end = false;
                 self.in_inline_compound = false;
                 self.last_was_word_space = false;
@@ -401,6 +412,7 @@ impl Engine {
             KeyCode::Enter => {
                 let decision = if self.buffer.is_empty() {
                     self.buffer.clear();
+                    self.last_fix = None;
                     EngineDecision::NoOp
                 } else {
                     self.evaluate_boundary('\n', ctx)
@@ -416,6 +428,7 @@ impl Engine {
             KeyCode::Backspace => {
                 self.last_was_word_space = false;
                 self.in_inline_compound = false;
+                self.pending_sentence_end = false;
                 if let Some(fix) = self.last_fix.take() {
                     if fix.app_id == ctx.app_id {
                         self.buffer.clear();
@@ -436,6 +449,7 @@ impl Engine {
                 if self.buffer.is_empty() {
                     self.buffer.clear();
                     self.in_inline_compound = false;
+                    self.last_fix = None;
                     if self.pending_sentence_end {
                         self.at_sentence_start = self.config.sentence_capitalisation;
                         self.pending_sentence_end = false;
@@ -446,7 +460,6 @@ impl Engine {
                     {
                         self.last_was_word_space = false;
                         self.at_sentence_start = self.config.sentence_capitalisation;
-                        self.last_fix = None;
                         return EngineDecision::Replace(EditPlan {
                             delete_n: 2,
                             insert_text: String::from(". "),
@@ -524,10 +537,24 @@ impl Engine {
             return EngineDecision::NoOp;
         }
 
+        let lower = word.to_lowercase();
+
+        // Skip URL scheme prefixes (`https:`, `mailto:`, etc.) even at sentence start.
+        if boundary == ':'
+            && matches!(
+                lower.as_str(),
+                "http" | "https" | "mailto" | "ftp" | "file" | "ws" | "wss"
+            )
+        {
+            self.last_fix = None;
+            return EngineDecision::NoOp;
+        }
+
+        let never_correct = self.is_never_correct(&ctx.app_id, &lower);
+
         // 1. Optional Yoruba/Igbo dot-below diacritics helper (`o.` -> `ọ`).
-        if self.config.diacritics_helper && boundary == '.' {
-            let allow_diacritic =
-                word.chars().count() == 1 || !self.dictionary.contains(&word.to_lowercase());
+        if self.config.diacritics_helper && boundary == '.' && !never_correct {
+            let allow_diacritic = word.chars().count() == 1 || !self.dictionary.contains(&lower);
             if allow_diacritic {
                 let with_dot = format!("{word}.");
                 if let Some(diacritic) = rules::apply_diacritic_shortcut(&with_dot) {
@@ -564,9 +591,6 @@ impl Engine {
             );
             return self.emit_replacement(word, expanded, boundary, ctx);
         }
-
-        let lower = word.to_lowercase();
-        let never_correct = self.is_never_correct(&ctx.app_id, &lower);
 
         // 3. CapsLock-accident fix (`tODAY` -> `Today`).
         let mut candidate: Option<String> = if !never_correct && self.config.capslock_fix {
@@ -861,6 +885,128 @@ mod tests {
 
         let output_enter = feed_text(&mut engine, &format!("{long_token}\nteh "), &ctx);
         assert_eq!(output_enter, format!("{long_token}\nthe "));
+    }
+
+    #[test]
+    fn regression_last_fix_clear_and_abandon_prevent_corrupt_undo() {
+        let ctx = autocorrect_ctx();
+        let mut engine = Engine::new();
+
+        // 1. abandon_last_fix clears pending undo after a failed OS injection.
+        assert_eq!(feed_text(&mut engine, "teh ", &ctx), "the ");
+        engine.abandon_last_fix();
+        assert_eq!(
+            engine.process_event(
+                &KeyEvent {
+                    key: KeyCode::Backspace,
+                    modifiers: Modifiers::default(),
+                    seq: 100,
+                },
+                &ctx
+            ),
+            EngineDecision::NoOp
+        );
+
+        // 2. Empty-buffer Space & Enter clear last_fix.
+        let _ = feed_text(&mut engine, "teh ", &ctx);
+        assert_eq!(
+            engine.process_event(
+                &KeyEvent {
+                    key: KeyCode::Space,
+                    modifiers: Modifiers::default(),
+                    seq: 101,
+                },
+                &ctx
+            ),
+            EngineDecision::NoOp
+        );
+        assert_eq!(
+            engine.process_event(
+                &KeyEvent {
+                    key: KeyCode::Backspace,
+                    modifiers: Modifiers::default(),
+                    seq: 102,
+                },
+                &ctx
+            ),
+            EngineDecision::NoOp
+        );
+
+        let _ = feed_text(&mut engine, "teh ", &ctx);
+        assert_eq!(
+            engine.process_event(
+                &KeyEvent {
+                    key: KeyCode::Enter,
+                    modifiers: Modifiers::default(),
+                    seq: 103,
+                },
+                &ctx
+            ),
+            EngineDecision::NoOp
+        );
+        assert_eq!(
+            engine.process_event(
+                &KeyEvent {
+                    key: KeyCode::Backspace,
+                    modifiers: Modifiers::default(),
+                    seq: 104,
+                },
+                &ctx
+            ),
+            EngineDecision::NoOp
+        );
+    }
+
+    #[test]
+    fn regression_url_schemes_navigation_and_diacritic_undo() {
+        let ctx = autocorrect_ctx();
+        let mut engine = Engine::with_config(EngineConfig {
+            diacritics_helper: true,
+            ..EngineConfig::default()
+        });
+
+        // URL scheme at sentence start must not be capitalized (`Https://`).
+        assert_eq!(
+            feed_text(&mut engine, "done. https://ligature.app ", &ctx),
+            "done. https://ligature.app "
+        );
+
+        // Navigation clears sentence-start state; Backspace clears pending sentence end.
+        let mut out = feed_text(&mut engine, "hello.", &ctx);
+        let _ = engine.process_event(
+            &KeyEvent {
+                key: KeyCode::Backspace,
+                modifiers: Modifiers::default(),
+                seq: 200,
+            },
+            &ctx,
+        );
+        out.push_str(&feed_text(&mut engine, " world ", &ctx));
+        assert_eq!(out, "hello. world ");
+
+        let _ = feed_text(&mut engine, "done. ", &ctx);
+        let _ = engine.process_event(
+            &KeyEvent {
+                key: KeyCode::Navigation,
+                modifiers: Modifiers::default(),
+                seq: 201,
+            },
+            &ctx,
+        );
+        assert_eq!(feed_text(&mut engine, "hello ", &ctx), "hello ");
+
+        // Diacritics helper respects session undo learning (`o.` -> Backspace -> keep `o.`).
+        assert_eq!(feed_text(&mut engine, "o.", &ctx), "ọ");
+        let undo = engine.process_event(
+            &KeyEvent {
+                key: KeyCode::Backspace,
+                modifiers: Modifiers::default(),
+                seq: 202,
+            },
+            &ctx,
+        );
+        assert!(matches!(undo, EngineDecision::Replace(_)));
+        assert_eq!(feed_text(&mut engine, "o.", &ctx), "o.");
     }
 }
 
