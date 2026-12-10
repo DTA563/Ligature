@@ -68,6 +68,8 @@ impl SqliteStore {
     }
 
     fn init(conn: Connection) -> Result<Self, StoreError> {
+        conn.execute_batch("PRAGMA busy_timeout = 2000; PRAGMA secure_delete = ON;")
+            .map_err(|err| StoreError::Database(err.to_string()))?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|err| StoreError::Database(err.to_string()))?;
         conn.execute(
@@ -328,6 +330,9 @@ impl SettingsStore for SqliteStore {
                 .map_err(|err| StoreError::Database(err.to_string()))?;
         }
         tx.commit()
+            .map_err(|err| StoreError::Database(err.to_string()))?;
+        self.conn
+            .execute_batch("VACUUM;")
             .map_err(|err| StoreError::Database(err.to_string()))
     }
 }
@@ -515,5 +520,41 @@ mod tests {
         assert!(after.snippets.is_empty());
         assert_eq!(after.never_correct.len(), 1);
         assert_eq!(after.never_correct[0].app.as_deref(), Some("notepad.exe"));
+    }
+
+    #[test]
+    fn sqlite_wipe_purges_free_pages_on_disk() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let db_path = std::env::temp_dir().join(format!("ligature-wipe-test-{nonce}.db"));
+        let secret_marker = "secretpersonalmarkerword";
+
+        {
+            let mut store = match SqliteStore::open(&db_path) {
+                Ok(s) => s,
+                Err(err) => panic!("failed to open temp sqlite: {err}"),
+            };
+            assert!(store
+                .add_user_word(UserWord {
+                    word: String::from(secret_marker),
+                    kind: WordKind::Personal,
+                })
+                .is_ok());
+            assert!(store.wipe_everything().is_ok());
+        }
+
+        let raw_bytes = match fs::read(&db_path) {
+            Ok(b) => b,
+            Err(err) => panic!("failed to read temp sqlite bytes: {err}"),
+        };
+        assert!(
+            !raw_bytes
+                .windows(secret_marker.len())
+                .any(|w| w == secret_marker.as_bytes()),
+            "deleted word bytes survived wipe_everything + VACUUM in SQLite file"
+        );
+        let _ = fs::remove_file(&db_path);
     }
 }
