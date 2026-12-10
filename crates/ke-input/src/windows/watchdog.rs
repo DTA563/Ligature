@@ -68,7 +68,7 @@ impl Watchdog {
     /// Queries Windows `GetLastInputInfo` and active key state to verify hook health.
     #[cfg(windows)]
     #[must_use]
-    pub fn check_system(&self, shared: &HookSharedState) -> WatchdogHealth {
+    pub fn check_system(&self, shared: &HookSharedState, skip_stall_check: bool) -> WatchdogHealth {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO,
         };
@@ -83,6 +83,10 @@ impl Watchdog {
             return WatchdogHealth::LatencyBreach {
                 max_us: snapshot.max_us,
             };
+        }
+
+        if skip_stall_check {
+            return WatchdogHealth::Healthy;
         }
 
         let mut lii = LASTINPUTINFO {

@@ -5,17 +5,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LMENU,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN,
-    WM_QUIT, WM_SYSKEYDOWN,
+    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG,
+    PM_NOREMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
 };
 
 use crate::queue::{
-    handle_raw_hook_event, HookSharedState, LIGATURE_EXTRA_INFO, LLKHF_INJECTED_FLAG,
+    handle_raw_hook_event_with_mods, HookSharedState, LIGATURE_EXTRA_INFO, LLKHF_INJECTED_FLAG,
+    MOD_FLAG_CAPS, MOD_FLAG_LALT, MOD_FLAG_LCTRL, MOD_FLAG_RALT, MOD_FLAG_RCTRL, MOD_FLAG_SHIFT,
+    MOD_FLAG_SNAPSHOTTED, MOD_FLAG_WIN,
 };
 use crate::InputError;
 
@@ -31,6 +37,44 @@ impl Drop for HookGuard {
         // on this same thread, and `Drop` executes exactly once.
         let _ = unsafe { UnhookWindowsHookEx(self.0) };
     }
+}
+
+fn hook_key_down(vk: VIRTUAL_KEY) -> bool {
+    // SAFETY: `GetAsyncKeyState` is thread-safe and reads live physical modifier state in the synchronous hook.
+    (unsafe { GetAsyncKeyState(i32::from(vk.0)) } as u16 & 0x8000) != 0
+}
+
+fn snapshot_hook_mod_flags() -> u8 {
+    let mut flags = MOD_FLAG_SNAPSHOTTED;
+    if hook_key_down(VK_SHIFT) || hook_key_down(VK_LSHIFT) || hook_key_down(VK_RSHIFT) {
+        flags |= MOD_FLAG_SHIFT;
+    }
+    let generic_ctrl = hook_key_down(VK_CONTROL);
+    let l_ctrl = hook_key_down(VK_LCONTROL);
+    let r_ctrl = hook_key_down(VK_RCONTROL);
+    if l_ctrl || (generic_ctrl && !r_ctrl) {
+        flags |= MOD_FLAG_LCTRL;
+    }
+    if r_ctrl {
+        flags |= MOD_FLAG_RCTRL;
+    }
+    let generic_alt = hook_key_down(VK_MENU);
+    let l_alt = hook_key_down(VK_LMENU);
+    let r_alt = hook_key_down(VK_RMENU);
+    if l_alt || (generic_alt && !r_alt) {
+        flags |= MOD_FLAG_LALT;
+    }
+    if r_alt {
+        flags |= MOD_FLAG_RALT;
+    }
+    if hook_key_down(VK_LWIN) || hook_key_down(VK_RWIN) {
+        flags |= MOD_FLAG_WIN;
+    }
+    // SAFETY: Hook thread pumps Win32 messages, so `GetKeyState(VK_CAPITAL)` reads current toggle state.
+    if (unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) } & 1) != 0 {
+        flags |= MOD_FLAG_CAPS;
+    }
+    flags
 }
 
 /// Low-level keyboard hook callback invoked by Windows on the hook thread.
@@ -58,13 +102,19 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     } else {
                         kbd.flags.0
                     };
-                    handle_raw_hook_event(
+                    let mod_flags = if is_key_down && (flags & LLKHF_INJECTED_FLAG) == 0 {
+                        snapshot_hook_mod_flags()
+                    } else {
+                        0
+                    };
+                    handle_raw_hook_event_with_mods(
                         shared,
                         kbd.vkCode,
                         kbd.scanCode,
                         flags,
                         kbd.time,
                         is_key_down,
+                        mod_flags,
                     );
                 }
             }
@@ -132,9 +182,13 @@ impl HookHandle {
                     }
                 };
 
+                let mut msg = MSG::default();
+                // SAFETY: Forces Windows to create this thread's message queue before sending `tid`
+                // so an immediate `PostThreadMessageW(tid, WM_QUIT, ...)` from `stop()` is never lost.
+                let _ = unsafe { PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE) };
+
                 let _ = tx.send(Ok(tid));
 
-                let mut msg = MSG::default();
                 loop {
                     // SAFETY: `msg` is valid stack memory; `GetMessageW` blocks until
                     // a message or `WM_QUIT` arrives on this thread's queue.

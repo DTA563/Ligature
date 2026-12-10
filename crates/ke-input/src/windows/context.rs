@@ -488,7 +488,8 @@ fn is_process_elevated(pid: u32) -> bool {
 
     match token_integrity_rid(handle.0) {
         Some(target_rid) => target_rid > self_integrity_rid(),
-        None => false,
+        // If process handle opened with limited info yet `OpenProcessToken` was denied, fail closed.
+        None => true,
     }
 }
 
@@ -696,9 +697,10 @@ fn inspect_element(
             // SAFETY: COM/UIA is initialized on the calling thread; `focused_hwnd` is queried safely.
             unsafe { automation.ElementFromHandle(focused_hwnd) }.ok()
         } else {
-            // SAFETY: Queries focused element via UIA, falling back to `ElementFromHandle` if needed.
+            // SAFETY: Queries focused element via UIA, falling back to `ElementFromHandle` ONLY for native Win32 edits
+            // so Chromium/WebView2 password inputs never degrade to outer `Document`.
             unsafe { automation.GetFocusedElement() }.ok().or_else(|| {
-                if focused_hwnd.0.is_null() {
+                if !is_native_edit || focused_hwnd.0.is_null() {
                     None
                 } else {
                     unsafe { automation.ElementFromHandle(focused_hwnd) }.ok()

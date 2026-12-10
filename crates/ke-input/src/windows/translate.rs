@@ -13,7 +13,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-use crate::queue::RawKeyEvent;
+use crate::queue::{
+    RawKeyEvent, MOD_FLAG_CAPS, MOD_FLAG_LALT, MOD_FLAG_LCTRL, MOD_FLAG_RALT, MOD_FLAG_RCTRL,
+    MOD_FLAG_SHIFT, MOD_FLAG_SNAPSHOTTED, MOD_FLAG_WIN,
+};
 
 /// Win10 1607+ `ToUnicodeEx` flag: do not alter dead-key / keyboard state.
 const TO_UNICODE_NO_STATE_CHANGE: u32 = 0x0000_0004;
@@ -75,15 +78,30 @@ pub fn translate_raw_event(raw: &RawKeyEvent) -> Option<KeyEvent> {
         return None;
     }
 
-    let shift = is_vk_down(VK_SHIFT) || is_vk_down(VK_LSHIFT) || is_vk_down(VK_RSHIFT);
-    let l_ctrl = is_vk_down(VK_LCONTROL);
-    let r_ctrl = is_vk_down(VK_RCONTROL);
-    let l_alt = is_vk_down(VK_LMENU);
-    let r_alt = is_vk_down(VK_RMENU);
-    let ctrl = l_ctrl || r_ctrl || is_vk_down(VK_CONTROL);
-    let alt = l_alt || r_alt || is_vk_down(VK_MENU);
-    let win = is_vk_down(VK_LWIN) || is_vk_down(VK_RWIN);
-    let caps = is_vk_toggled(VK_CAPITAL);
+    let (shift, l_ctrl, _r_ctrl, _l_alt, r_alt, ctrl, alt, win, caps) =
+        if (raw.mod_flags & MOD_FLAG_SNAPSHOTTED) != 0 {
+            let shift = (raw.mod_flags & MOD_FLAG_SHIFT) != 0;
+            let l_ctrl = (raw.mod_flags & MOD_FLAG_LCTRL) != 0;
+            let r_ctrl = (raw.mod_flags & MOD_FLAG_RCTRL) != 0;
+            let l_alt = (raw.mod_flags & MOD_FLAG_LALT) != 0;
+            let r_alt = (raw.mod_flags & MOD_FLAG_RALT) != 0;
+            let ctrl = l_ctrl || r_ctrl;
+            let alt = l_alt || r_alt;
+            let win = (raw.mod_flags & MOD_FLAG_WIN) != 0;
+            let caps = (raw.mod_flags & MOD_FLAG_CAPS) != 0;
+            (shift, l_ctrl, r_ctrl, l_alt, r_alt, ctrl, alt, win, caps)
+        } else {
+            let shift = is_vk_down(VK_SHIFT) || is_vk_down(VK_LSHIFT) || is_vk_down(VK_RSHIFT);
+            let l_ctrl = is_vk_down(VK_LCONTROL);
+            let r_ctrl = is_vk_down(VK_RCONTROL);
+            let l_alt = is_vk_down(VK_LMENU);
+            let r_alt = is_vk_down(VK_RMENU);
+            let ctrl = l_ctrl || r_ctrl || is_vk_down(VK_CONTROL);
+            let alt = l_alt || r_alt || is_vk_down(VK_MENU);
+            let win = is_vk_down(VK_LWIN) || is_vk_down(VK_RWIN);
+            let caps = is_vk_toggled(VK_CAPITAL);
+            (shift, l_ctrl, r_ctrl, l_alt, r_alt, ctrl, alt, win, caps)
+        };
 
     let is_alt_gr = r_alt && l_ctrl;
     let modifiers = Modifiers { ctrl, alt, win };

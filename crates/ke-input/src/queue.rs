@@ -26,6 +26,16 @@ const HIST_BUCKETS: usize = 64;
 const BUCKET_STEP_US: u64 = 25;
 const FINE_BUCKETS: usize = 62; // 0..1550 us in 25 us steps
 
+/// Snapshot modifier bitflags captured synchronously inside the hook callback.
+pub const MOD_FLAG_SHIFT: u8 = 1 << 0;
+pub const MOD_FLAG_LCTRL: u8 = 1 << 1;
+pub const MOD_FLAG_RCTRL: u8 = 1 << 2;
+pub const MOD_FLAG_LALT: u8 = 1 << 3;
+pub const MOD_FLAG_RALT: u8 = 1 << 4;
+pub const MOD_FLAG_WIN: u8 = 1 << 5;
+pub const MOD_FLAG_CAPS: u8 = 1 << 6;
+pub const MOD_FLAG_SNAPSHOTTED: u8 = 1 << 7;
+
 /// Raw keyboard event copied out of `KBDLLHOOKSTRUCT` inside the hook callback.
 ///
 /// Only transient key/scan metadata is copied into the lock-free queue; raw
@@ -38,6 +48,7 @@ pub struct RawKeyEvent {
     pub time_ms: u32,
     pub seq: u64,
     pub is_key_down: bool,
+    pub mod_flags: u8,
 }
 
 /// Lock-free fixed-bucket latency histogram for hook callback timings.
@@ -121,6 +132,14 @@ impl LatencyHistogram {
     pub fn max_us(&self) -> u64 {
         self.max_ns.load(Ordering::Relaxed) / 1_000
     }
+
+    /// Resets all bucket counters and `max_ns` back to zero.
+    pub fn reset(&self) {
+        for bucket in &self.buckets {
+            bucket.store(0, Ordering::Relaxed);
+        }
+        self.max_ns.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Aggregate-only telemetry snapshot; never carries characters, keys, or titles.
@@ -196,12 +215,13 @@ impl HookSharedState {
         }
     }
 
-    /// Clears transient queue/fail-open state before (re)starting the hook.
+    /// Clears transient queue/fail-open/latency state before (re)starting the hook.
     pub fn reset_for_start(&self, now_tick_ms: u32) {
         while self.queue.pop().is_some() {}
         self.fail_open.store(false, Ordering::Release);
         self.last_event_tick_ms
             .store(now_tick_ms, Ordering::Relaxed);
+        self.latency.reset();
     }
 
     /// Returns `true` when fail-open has been triggered.
@@ -281,10 +301,34 @@ pub fn handle_raw_hook_event(
         flags,
         time_ms,
         is_key_down,
+        0,
         || {},
     );
 }
 
+/// Processes one `WH_KEYBOARD_LL` event along with hook-time modifier snapshot bits.
+pub fn handle_raw_hook_event_with_mods(
+    shared: &HookSharedState,
+    vk_code: u32,
+    scan_code: u32,
+    flags: u32,
+    time_ms: u32,
+    is_key_down: bool,
+    mod_flags: u8,
+) {
+    handle_raw_hook_event_with(
+        shared,
+        vk_code,
+        scan_code,
+        flags,
+        time_ms,
+        is_key_down,
+        mod_flags,
+        || {},
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_raw_hook_event_with<F>(
     shared: &HookSharedState,
     vk_code: u32,
@@ -292,6 +336,7 @@ fn handle_raw_hook_event_with<F>(
     flags: u32,
     time_ms: u32,
     is_key_down: bool,
+    mod_flags: u8,
     hook_probe: F,
 ) where
     F: FnOnce(),
@@ -324,6 +369,7 @@ fn handle_raw_hook_event_with<F>(
             time_ms,
             seq,
             is_key_down,
+            mod_flags,
         };
 
         if shared.queue.push(raw).is_ok() {
@@ -380,10 +426,10 @@ mod tests {
         }
 
         for idx in 0_u32..10_000 {
-            handle_raw_hook_event(&shared, 0x41 + (idx % 26), 0x1E, 0, idx, true);
-            if idx % 2048 == 2047 {
+            while shared.queue.len() >= HOOK_QUEUE_CAPACITY / 2 {
                 thread::yield_now();
             }
+            handle_raw_hook_event(&shared, 0x41 + (idx % 26), 0x1E, 0, idx, true);
         }
 
         done.store(true, Ordering::Release);
@@ -428,9 +474,23 @@ mod tests {
     }
 
     #[test]
+    fn reset_for_start_clears_latency_breach_state() {
+        let shared = HookSharedState::new();
+        shared.latency.record_ns(CALLBACK_HARD_CAP_NS + 100_000);
+        shared.trip_fail_open();
+        assert!(shared.snapshot().max_us >= CALLBACK_HARD_CAP_NS / 1_000);
+
+        shared.reset_for_start(42);
+        let snap = shared.snapshot();
+        assert!(!snap.fail_open);
+        assert_eq!(snap.max_us, 0);
+        assert_eq!(snap.p99_us, 0);
+    }
+
+    #[test]
     fn panic_in_callback_is_caught_and_trips_fail_open() {
         let shared = HookSharedState::new();
-        handle_raw_hook_event_with(&shared, 0x41, 0x1E, 0, 1, true, || {
+        handle_raw_hook_event_with(&shared, 0x41, 0x1E, 0, 1, true, 0, || {
             panic!("simulated hook fault");
         });
 

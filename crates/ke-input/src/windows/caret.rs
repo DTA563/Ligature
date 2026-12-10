@@ -6,7 +6,7 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId, GUITHREADINFO,
 };
@@ -62,9 +62,9 @@ pub fn resolve_caret_anchor(fg_hwnd: isize, focus_hwnd: isize) -> Option<CaretAn
         )
     };
 
-    let work_area = monitor_work_area(point);
+    let (work_area, monitor_dpi) = monitor_work_area_and_dpi(point);
     let dpi_hwnd = first_non_null(&[caret_hwnd, focus, fg]);
-    let dpi_scale = window_dpi_scale(dpi_hwnd);
+    let dpi_scale = monitor_dpi.unwrap_or_else(|| window_dpi_scale(dpi_hwnd));
 
     Some(CaretAnchor {
         point,
@@ -164,7 +164,7 @@ fn window_rect(hwnd: HWND) -> Option<RECT> {
     Some(rect)
 }
 
-fn monitor_work_area(point: ScreenPoint) -> ScreenRect {
+fn monitor_work_area_and_dpi(point: ScreenPoint) -> (ScreenRect, Option<f32>) {
     let pt = POINT {
         x: point.x,
         y: point.y,
@@ -172,15 +172,27 @@ fn monitor_work_area(point: ScreenPoint) -> ScreenRect {
     // SAFETY: `MonitorFromPoint` takes a `POINT` by value and returns an `HMONITOR`.
     let hmonitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
     if hmonitor.is_invalid() {
-        return DEFAULT_WORK_AREA;
+        return (DEFAULT_WORK_AREA, None);
     }
+
+    let mut dpi_x = 0_u32;
+    let mut dpi_y = 0_u32;
+    // SAFETY: `hmonitor` is validated non-invalid; `dpi_x`/`dpi_y` are valid writable `u32` stack locals.
+    let dpi_scale =
+        if unsafe { GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
+            && dpi_x > 0
+        {
+            Some((dpi_x as f32 / 96.0).clamp(0.5, 4.0))
+        } else {
+            None
+        };
 
     let mut mi = MONITORINFO {
         cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(0),
         ..Default::default()
     };
     // SAFETY: `mi.cbSize` is initialized and `hmonitor` was validated non-invalid above.
-    if unsafe { GetMonitorInfoW(hmonitor, &mut mi) }.as_bool() {
+    let work_area = if unsafe { GetMonitorInfoW(hmonitor, &mut mi) }.as_bool() {
         ScreenRect {
             left: mi.rcWork.left,
             top: mi.rcWork.top,
@@ -189,7 +201,9 @@ fn monitor_work_area(point: ScreenPoint) -> ScreenRect {
         }
     } else {
         DEFAULT_WORK_AREA
-    }
+    };
+
+    (work_area, dpi_scale)
 }
 
 fn window_dpi_scale(hwnd: HWND) -> f32 {

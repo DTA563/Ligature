@@ -101,6 +101,22 @@ impl WindowsInputBackend {
             .map(ContextMonitor::snapshot)
             .unwrap_or_default();
 
+        // Fail closed while `ContextMonitor` catches up after a foreground HWND transition so
+        // typing immediately after switching to a password box/terminal never uses stale policy.
+        if self.last_hwnd == 0 || probe.fg_hwnd != self.last_hwnd {
+            return ResolvedContext {
+                exe_name: None,
+                snapshot: ContextSnapshot {
+                    app_id: String::from("pending-context"),
+                    is_password: false,
+                    is_elevated: false,
+                    is_ime_composing: false,
+                    mode: AppMode::Off,
+                },
+                pause_reason: None,
+            };
+        }
+
         let signals = RawContextSignals {
             is_unreliable: self.unreliable_hwnds.contains(&self.last_hwnd),
             autocorrect_enabled: self.autocorrect_enabled,
@@ -173,12 +189,22 @@ impl WindowsInputBackend {
         self.shared.snapshot()
     }
 
+    /// Returns the most recently observed foreground and focus HWNDs for Pill caret placement.
+    #[must_use]
+    pub const fn active_hwnds(&self) -> (isize, isize) {
+        (self.last_hwnd, self.last_focus_hwnd)
+    }
+
     /// Evaluates watchdog health; trips fail-open and unhooks on stall or breach.
     pub fn check_watchdog(&mut self) -> WatchdogHealth {
         if !self.is_observing() {
             return WatchdogHealth::Healthy;
         }
-        let health = self.watchdog.check_system(&self.shared);
+        let skip_stall = matches!(
+            self.resolved_context().pause_reason,
+            Some(policy::PauseReason::ElevatedWindow)
+        );
+        let health = self.watchdog.check_system(&self.shared, skip_stall);
         if !matches!(health, WatchdogHealth::Healthy) {
             self.shared.trip_fail_open();
             self.stop_observing();
@@ -225,8 +251,8 @@ impl InputBackend for WindowsInputBackend {
         }
 
         while let Some(raw) = self.shared.pop() {
+            self.last_dispatched_seq = raw.seq;
             if let Some(event) = translate_raw_event(&raw) {
-                self.last_dispatched_seq = raw.seq;
                 return Some(event);
             }
         }
