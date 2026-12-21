@@ -60,9 +60,16 @@ jobs:
       - name: cargo-deny check
         run: cargo deny check
       - name: Install tauri-cli
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
-        with:
-          tool: tauri-cli
+        shell: pwsh
+        run: |
+          $cargoBin = if ($env:CARGO_HOME) { Join-Path $env:CARGO_HOME "bin" } else { Join-Path $env:USERPROFILE ".cargo\bin" }
+          New-Item -ItemType Directory -Path $cargoBin -Force | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP "cargo-binstall.zip"
+          Invoke-WebRequest -Uri "https://github.com/cargo-bins/cargo-binstall/releases/latest/download/cargo-binstall-x86_64-pc-windows-msvc.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $cargoBin -Force
+          $env:PATH = "$cargoBin;$env:PATH"
+          cargo binstall --no-confirm "tauri-cli@^2"
+          cargo tauri --version
       - name: Build plain release binary and NSIS installer (no packers)
         working-directory: crates/ke-app
         run: cargo tauri build --bundles nsis
