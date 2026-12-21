@@ -1,18 +1,22 @@
 import { useState } from "react";
-import type { EngineOptionsDto, Strength } from "../ipc/types";
+import type { EngineOptionsDto, StartupStateDto, Strength } from "../ipc/types";
 import { SegmentedControl, ToggleSwitch } from "./Controls";
 import { TestFieldBox } from "./TestFieldBox";
 
 interface OnboardingWizardProps {
   options: EngineOptionsDto;
+  startupState: StartupStateDto;
   onUpdateOptions: (next: EngineOptionsDto) => Promise<void>;
+  onToggleStartup: (enabled: boolean) => Promise<void>;
   onEnableEverywhere: () => Promise<void>;
   onFinishTour: () => void;
 }
 
 export function OnboardingWizard({
   options,
+  startupState,
   onUpdateOptions,
+  onToggleStartup,
   onEnableEverywhere,
   onFinishTour,
 }: OnboardingWizardProps) {
@@ -122,6 +126,18 @@ export function OnboardingWizard({
                   void onUpdateOptions({ ...options, enablePcm });
                 }}
               />
+
+              {startupState.supported && (
+                <ToggleSwitch
+                  id="onboard-startup"
+                  label="Start Ligature with Windows"
+                  description="Starts silently in the system tray when you sign in so typing assistance is always ready."
+                  checked={startupState.enabled}
+                  onChange={(next) => {
+                    void onToggleStartup(next);
+                  }}
+                />
+              )}
 
               <div className="setting-row">
                 <div className="setting-meta">

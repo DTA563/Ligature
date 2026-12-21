@@ -6,6 +6,7 @@ import type {
   NeverCorrectDto,
   SettingsExportDto,
   SnippetDto,
+  StartupStateDto,
   StatusDto,
   Strength,
   TestFieldInput,
@@ -119,6 +120,7 @@ interface MockState {
   pauseReason: string | null;
   bufferedChars: number;
   ledgerEnabled: boolean;
+  launchAtStartup: boolean;
   nextLedgerId: number;
   options: EngineOptionsDto;
   appRules: AppRuleDto[];
@@ -136,6 +138,7 @@ function createInitialState(): MockState {
     pauseReason: null,
     bufferedChars: 0,
     ledgerEnabled: false,
+    launchAtStartup: true,
     nextLedgerId: 1,
     options: {
       strength: "standard",
@@ -506,6 +509,20 @@ export const mockBackend = {
     state.ledger = [];
     state.ledgerEnabled = false;
     state.bufferedChars = 0;
+  },
+
+  getLaunchAtStartup(): StartupStateDto {
+    return {
+      enabled: state.launchAtStartup,
+      supported: true,
+      disabledByUserOrPolicy: false,
+      kind: "msixTask",
+    };
+  },
+
+  setLaunchAtStartup(enabled: boolean): StartupStateDto {
+    state.launchAtStartup = enabled;
+    return this.getLaunchAtStartup();
   },
 
   exportSettingsJson(): SettingsExportDto {

@@ -10,6 +10,7 @@ import type {
   EngineOptionsDto,
   LedgerEntryDto,
   SnippetDto,
+  StartupStateDto,
   StatusDto,
   UserWordDto,
 } from "./ipc/types";
@@ -79,6 +80,13 @@ const DEFAULT_OPTIONS: EngineOptionsDto = {
   hotkey: "Ctrl+Alt+P",
 };
 
+const DEFAULT_STARTUP_STATE: StartupStateDto = {
+  enabled: false,
+  supported: true,
+  disabledByUserOrPolicy: false,
+  kind: "registryRun",
+};
+
 function StandaloneTrayRoute() {
   const [status, setStatus] = useState<StatusDto>(DEFAULT_STATUS);
   const [ledger, setLedger] = useState<LedgerEntryDto[]>([]);
@@ -136,6 +144,9 @@ export function App() {
   const [words, setWords] = useState<UserWordDto[]>([]);
   const [snippets, setSnippets] = useState<SnippetDto[]>([]);
   const [ledger, setLedger] = useState<LedgerEntryDto[]>([]);
+  const [startupState, setStartupState] = useState<StartupStateDto>(
+    DEFAULT_STARTUP_STATE,
+  );
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const navRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const optionsChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -148,21 +159,30 @@ export function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [nextStatus, nextOptions, nextApps, nextWords, nextSnippets, nextLedger] =
-        await Promise.all([
-          ipcClient.getStatus(),
-          ipcClient.getOptions(),
-          ipcClient.listApps(),
-          ipcClient.listWords(),
-          ipcClient.listSnippets(),
-          ipcClient.getLedger(),
-        ]);
+      const [
+        nextStatus,
+        nextOptions,
+        nextApps,
+        nextWords,
+        nextSnippets,
+        nextLedger,
+        nextStartup,
+      ] = await Promise.all([
+        ipcClient.getStatus(),
+        ipcClient.getOptions(),
+        ipcClient.listApps(),
+        ipcClient.listWords(),
+        ipcClient.listSnippets(),
+        ipcClient.getLedger(),
+        ipcClient.getLaunchAtStartup(),
+      ]);
       setStatus(nextStatus);
       setOptions(nextOptions);
       setApps(nextApps);
       setWords(nextWords);
       setSnippets(nextSnippets);
       setLedger(nextLedger);
+      setStartupState(nextStartup);
     } catch (err) {
       reportError(err);
     }
@@ -270,6 +290,16 @@ export function App() {
     }
   };
 
+  const handleToggleStartup = async (enabled: boolean) => {
+    try {
+      const nextStartup = await ipcClient.setLaunchAtStartup(enabled);
+      setStartupState(nextStartup);
+      setErrorBanner(null);
+    } catch (err) {
+      reportError(err);
+    }
+  };
+
   const handleEnableEverywhere = async () => {
     await handleToggleEnabled(true);
     completeOnboarding();
@@ -291,7 +321,9 @@ export function App() {
     return (
       <OnboardingWizard
         options={options}
+        startupState={startupState}
         onUpdateOptions={handleUpdateOptions}
+        onToggleStartup={handleToggleStartup}
         onEnableEverywhere={handleEnableEverywhere}
         onFinishTour={completeOnboarding}
       />
@@ -477,7 +509,9 @@ export function App() {
         {activeTab === "behaviour" && (
           <BehaviourScreen
             options={options}
+            startupState={startupState}
             onUpdateOptions={handleUpdateOptions}
+            onToggleStartup={handleToggleStartup}
           />
         )}
 

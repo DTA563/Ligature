@@ -1,14 +1,23 @@
 import { SegmentedControl, ToggleSwitch } from "../components/Controls";
-import type { EngineOptionsDto, Strength, ThemeMode } from "../ipc/types";
+import type {
+  EngineOptionsDto,
+  StartupStateDto,
+  Strength,
+  ThemeMode,
+} from "../ipc/types";
 
 interface BehaviourScreenProps {
   options: EngineOptionsDto;
+  startupState: StartupStateDto;
   onUpdateOptions: (next: EngineOptionsDto) => Promise<void>;
+  onToggleStartup: (enabled: boolean) => Promise<void>;
 }
 
 export function BehaviourScreen({
   options,
+  startupState,
   onUpdateOptions,
+  onToggleStartup,
 }: BehaviourScreenProps) {
   return (
     <section aria-labelledby="behaviour-heading">
@@ -117,6 +126,25 @@ export function BehaviourScreen({
             void onUpdateOptions({ ...options, dyslexiaFont });
           }}
         />
+
+        {startupState.supported && (
+          <>
+            <ToggleSwitch
+              id="beh-startup"
+              label="Start Ligature with Windows"
+              description="Starts silently in the system tray when you sign in so typing assistance is always ready."
+              checked={startupState.enabled}
+              onChange={(next) => {
+                void onToggleStartup(next);
+              }}
+            />
+            {startupState.disabledByUserOrPolicy && (
+              <p className="caption" style={{ marginTop: "0.35rem" }}>
+                Startup is currently disabled in Windows Settings → Apps → Startup.
+              </p>
+            )}
+          </>
+        )}
 
         <div className="setting-row">
           <div className="setting-meta">

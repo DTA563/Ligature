@@ -8,6 +8,15 @@ export type WordKind = "personal" | "localPack";
 
 export type LedgerKind = "fixed" | "kept";
 
+export type StartupKind = "msixTask" | "registryRun" | "unsupported";
+
+export interface StartupStateDto {
+  enabled: boolean;
+  supported: boolean;
+  disabledByUserOrPolicy: boolean;
+  kind: StartupKind;
+}
+
 export interface StatusDto {
   enabled: boolean;
   autocorrectEnabled: boolean;

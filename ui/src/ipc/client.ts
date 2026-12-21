@@ -6,6 +6,7 @@ import type {
   LedgerEntryDto,
   SettingsExportDto,
   SnippetDto,
+  StartupStateDto,
   StatusDto,
   Strength,
   TestFieldInput,
@@ -183,6 +184,18 @@ export const ipcClient = {
         // Ignore storage unavailability in restricted contexts.
       }
     });
+  },
+
+  getLaunchAtStartup(): Promise<StartupStateDto> {
+    return invokeIpc("get_launch_at_startup", undefined, () =>
+      mockBackend.getLaunchAtStartup(),
+    );
+  },
+
+  setLaunchAtStartup(enabled: boolean): Promise<StartupStateDto> {
+    return invokeIpc("set_launch_at_startup", { enabled }, () =>
+      mockBackend.setLaunchAtStartup(enabled),
+    );
   },
 
   evalTestField(input: TestFieldInput): Promise<TestFieldResult> {

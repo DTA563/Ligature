@@ -276,6 +276,15 @@ describe("Ligature Paper & Ink UI", () => {
       );
     });
 
+    const startupSwitch = screen.getByRole("switch", {
+      name: /Start Ligature with Windows/i,
+    });
+    expect(startupSwitch).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(startupSwitch);
+    await waitFor(() => {
+      expect(startupSwitch).toHaveAttribute("aria-checked", "false");
+    });
+
     fireEvent.click(screen.getByRole("button", { name: "Privacy" }));
     expect(screen.getByTestId("memory-readout")).toHaveTextContent(
       "Right now in memory: the last 0 characters",
