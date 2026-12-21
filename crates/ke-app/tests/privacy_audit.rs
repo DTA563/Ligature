@@ -514,6 +514,17 @@ fn static_security_and_privacy_guardrails() {
     assert!(cargo_toml.contains("unwrap_used = \"deny\""));
     assert!(cargo_toml.contains("panic = \"unwind\""));
     assert!(!cargo_toml.contains("panic = \"abort\""));
+
+    // 6. ke-app embeds ui/dist via tauri/custom-protocol instead of pointing at Vite devUrl.
+    const {
+        assert!(
+            ke_app::USES_BUNDLED_FRONTEND,
+            "ke-app must enable custom-protocol so release builds never load localhost:5173"
+        );
+    }
+    let app_cargo_toml = read_text(&root.join("crates/ke-app/Cargo.toml"));
+    assert!(app_cargo_toml.contains("default = [\"custom-protocol\"]"));
+    assert!(app_cargo_toml.contains("custom-protocol = [\"tauri/custom-protocol\"]"));
 }
 
 #[test]

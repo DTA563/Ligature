@@ -7,3 +7,7 @@ pub mod startup;
 pub mod tauri_shell;
 #[cfg(windows)]
 pub mod tray;
+
+/// `true` when `ke-app` embeds the compiled `ui/dist` bundle via `tauri/custom-protocol`
+/// instead of pointing WebView2 at the Vite dev server (`devUrl`).
+pub const USES_BUNDLED_FRONTEND: bool = cfg!(feature = "custom-protocol");

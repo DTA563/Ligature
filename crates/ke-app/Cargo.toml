@@ -8,6 +8,10 @@ authors.workspace = true
 repository.workspace = true
 description = "Offline typing assistant (keyboard hook)"
 
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 ke-core = { path = "../ke-core" }
 ke-input = { path = "../ke-input" }
