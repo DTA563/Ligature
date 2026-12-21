@@ -9,7 +9,7 @@
   <Identity
     Name="DavidAbe.Ligature"
     Publisher="CN=917FB16D-54FA-4A11-BB07-5CD018A95B77"
-    Version="1.0.1.0"
+    Version="1.0.2.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
