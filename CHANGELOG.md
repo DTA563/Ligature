@@ -4,7 +4,23 @@ All notable changes to Ligature are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] — Targeting `[0.1.0]`
+## [0.1.1] — 2026-12-21 (Pre-release)
+
+### Added
+- **Silent Windows Auto-Startup:**
+  - MSIX `windows.startupTask` extension (`TaskId="LigatureStartupTask"`, `Enabled="true"`, `DisplayName="Ligature"`) in `packaging/msix/AppxManifest.xml` (`Version="1.0.1.0"`).
+  - Unpackaged per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` registration (`"<exe>" --startup`) and WinRT `StartupTask` activation detection (`AppInstance::GetActivatedEventArgs`) in `crates/ke-app/src/startup.rs`.
+  - Per-user `SingleInstanceGuard` mutex that wakes and focuses the existing Settings window (`WM_WAKE_SETTINGS`) when launched again.
+  - `"Start Ligature with Windows"` toggle in `Behaviour` and `Onboarding` (`get_launch_at_startup` / `set_launch_at_startup` IPC commands).
+- **Custom Tray Icon & Window UX:**
+  - Embedded multi-resolution Concept A `.ico` in the Windows hidden-icons tray (`CreateIconFromResourceEx` sized to `SM_CXSMICON`/`SM_CYSMICON`, with executable/stock icon fallbacks and `DestroyIcon` cleanup).
+  - Single left-click (`WM_LBUTTONUP`) and double-click (`WM_LBUTTONDBLCLK`) open the full Settings window while right-click preserves the context menu and closing (`X`) hides back to the tray.
+  - `TaskbarCreated` message handling to automatically restore the tray icon after Explorer restarts.
+
+### Changed
+- Normal manual launches (`!silent_startup`) now open the Settings window immediately; sign-in startup (`--startup`, `--minimized`, or MSIX `StartupTask` activation) stays silently in the tray.
+
+## [0.1.0] — 2026-12-10 (Pre-release)
 
 ### Added
 - **M0 — Foundation & Contracts:**

@@ -15,10 +15,10 @@ export function AboutScreen({
             About Ligature
           </h1>
           <p className="subtitle">
-            Ligature v0.1.0 &bull; Dual-licensed under MIT / Apache-2.0
+            Ligature v0.1.1 &bull; Dual-licensed under MIT / Apache-2.0
           </p>
         </div>
-        <span className="tag mono">v0.1.0</span>
+        <span className="tag mono">v0.1.1</span>
       </header>
 
       <div className="card">

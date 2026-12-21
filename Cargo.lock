@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "compat-harness"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ke-core",
  "ke-input",
@@ -1785,7 +1785,7 @@ dependencies = [
 
 [[package]]
 name = "ke-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ke-core",
  "ke-input",
@@ -1799,14 +1799,14 @@ dependencies = [
 
 [[package]]
 name = "ke-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "ke-input"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossbeam-queue",
  "ke-core",
@@ -1815,7 +1815,7 @@ dependencies = [
 
 [[package]]
 name = "ke-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ke-core",
  "rusqlite",
@@ -3786,7 +3786,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "typesim"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ke-core",
 ]
