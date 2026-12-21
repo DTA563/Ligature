@@ -16,6 +16,7 @@ use crate::ipc::{
     EngineOptionsDto, LedgerEntryDto, SnippetDto, StatusDto, StrengthDto, TestFieldEvalResultDto,
     TestFieldInputDto, TestFieldSuggestionDto, UserWordDto, WordKindDto,
 };
+use crate::startup::StartupStateDto;
 
 #[cfg(windows)]
 const PILL_LOGICAL_SIZE: (i32, i32) = (340, 76);
@@ -238,6 +239,16 @@ fn complete_onboarding(
 }
 
 #[tauri::command]
+fn get_launch_at_startup() -> Result<StartupStateDto, String> {
+    crate::startup::get_startup_state()
+}
+
+#[tauri::command]
+fn set_launch_at_startup(enabled: bool) -> Result<StartupStateDto, String> {
+    crate::startup::set_startup_enabled(enabled)
+}
+
+#[tauri::command]
 fn eval_test_field(
     state: tauri::State<'_, Mutex<AppController>>,
     input: TestFieldInputDto,
@@ -289,10 +300,11 @@ pub fn position_pill_near_caret(
 
 fn show_settings_window(app: &tauri::AppHandle) {
     if let Some(settings) = app.get_webview_window("settings") {
-        let _ = settings.show();
         let _ = settings.unminimize();
+        let _ = settings.show();
         let _ = settings.set_focus();
     }
+    notify_settings_webview_status(app);
 }
 
 fn notify_settings_webview_status(app: &tauri::AppHandle) {
@@ -304,9 +316,9 @@ fn notify_settings_webview_status(app: &tauri::AppHandle) {
 }
 
 /// Launches the Tauri 2 Settings/Pill desktop shell alongside the Win32 tray and keyboard loop.
-pub fn run(initial_autocorrect_override: Option<bool>) -> Result<(), String> {
+pub fn run(initial_autocorrect_override: Option<bool>, silent_startup: bool) -> Result<(), String> {
     let controller = AppController::new(open_local_store());
-    let should_show_first_run = !controller.is_onboarding_completed();
+    let should_show_on_launch = !silent_startup;
     #[cfg(not(windows))]
     let _ = initial_autocorrect_override;
 
@@ -339,6 +351,8 @@ pub fn run(initial_autocorrect_override: Option<bool>) -> Result<(), String> {
             export_settings_json,
             get_onboarding_completed,
             complete_onboarding,
+            get_launch_at_startup,
+            set_launch_at_startup,
             eval_test_field,
             accept_test_field_suggestion,
         ])
@@ -348,7 +362,7 @@ pub fn run(initial_autocorrect_override: Option<bool>) -> Result<(), String> {
                 let _ = pill.set_ignore_cursor_events(true);
             }
 
-            if should_show_first_run {
+            if should_show_on_launch {
                 show_settings_window(app.handle());
             }
 

@@ -119,6 +119,16 @@ fn main() {
         None
     };
     let tray_only = args.iter().any(|arg| arg == "--tray-only");
+    let silent_startup = args
+        .iter()
+        .any(|arg| arg == "--startup" || arg == "--minimized")
+        || ke_app::startup::is_msix_startup_task_activation();
+
+    let _instance_guard =
+        match ke_app::startup::acquire_single_instance(!silent_startup && !tray_only) {
+            Some(guard) => guard,
+            None => return,
+        };
 
     if tray_only {
         #[cfg(windows)]
@@ -136,7 +146,7 @@ fn main() {
         }
     }
 
-    if let Err(err) = ke_app::tauri_shell::run(autocorrect_override) {
+    if let Err(err) = ke_app::tauri_shell::run(autocorrect_override, silent_startup) {
         eprintln!("[ligature] desktop shell failed: {err}");
         std::process::exit(1);
     }

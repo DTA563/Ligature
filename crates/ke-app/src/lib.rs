@@ -3,6 +3,7 @@
 
 pub mod ipc;
 pub mod ledger;
+pub mod startup;
 pub mod tauri_shell;
 #[cfg(windows)]
 pub mod tray;

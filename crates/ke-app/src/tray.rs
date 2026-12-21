@@ -4,7 +4,7 @@
 //! reasons—never keystrokes, characters, words, or window titles.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ use ke_store::{AppRule, SettingsStore};
 use crate::ipc::open_local_store;
 use crate::ledger::zeroize_string;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -32,20 +32,24 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadIconW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, TrackPopupMenu,
-    TranslateMessage, HMENU, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+    GetMessageW, GetSystemMetrics, KillTimer, LoadIconW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu,
+    TranslateMessage, HICON, HMENU, IDI_APPLICATION, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG,
+    SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_SYNC_TRAY: u32 = WM_APP + 2;
 const WM_SHUTDOWN_TRAY: u32 = WM_APP + 3;
+const WM_WAKE_SETTINGS: u32 = WM_APP + 4;
 const TRAY_ICON_ID: u32 = 1;
 const HOTKEY_PAUSE_ID: i32 = 1;
 const TIMER_TOOLTIP_ID: usize = 1;
+const TRAY_ICON_ICO: &[u8] = include_bytes!("../icons/icon.ico");
 
 const MENU_TOGGLE_PAUSE: usize = 1001;
 const MENU_QUIT: usize = 1002;
@@ -113,6 +117,9 @@ impl Default for TrayContextInfo {
 static TRAY_STATE: AtomicU8 = AtomicU8::new(STATE_PAUSED);
 static AUTOCORRECT_ENABLED: AtomicBool = AtomicBool::new(false);
 static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
+static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
+static TRAY_HICON: AtomicUsize = AtomicUsize::new(0);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 static TRAY_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SHARED_METRICS: std::sync::OnceLock<Arc<HookSharedState>> = std::sync::OnceLock::new();
 static CMD_TX: std::sync::OnceLock<Mutex<Option<mpsc::Sender<ObserverCommand>>>> =
@@ -134,7 +141,7 @@ enum ObserverCommand {
 struct TrayIconGuard {
     hwnd: HWND,
     hotkey_registered: bool,
-    tray_added: bool,
+    owned_icon: Option<HICON>,
 }
 
 impl Drop for TrayIconGuard {
@@ -143,7 +150,7 @@ impl Drop for TrayIconGuard {
             // SAFETY: `self.hwnd` is valid while `TrayIconGuard` is alive.
             let _ = unsafe { UnregisterHotKey(self.hwnd, HOTKEY_PAUSE_ID) };
         }
-        if self.tray_added {
+        if TRAY_ADDED.swap(false, Ordering::AcqRel) {
             let nid = NOTIFYICONDATAW {
                 cbSize: u32::try_from(std::mem::size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
                 hWnd: self.hwnd,
@@ -153,7 +160,126 @@ impl Drop for TrayIconGuard {
             // SAFETY: `nid` identifies the tray icon previously added with `NIM_ADD`.
             let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
         }
+        TRAY_HICON.store(0, Ordering::Release);
+        if let Some(icon) = self.owned_icon.take() {
+            if !icon.is_invalid() {
+                // SAFETY: `icon` was created via `CreateIconFromResourceEx` and is destroyed once.
+                let _ = unsafe { DestroyIcon(icon) };
+            }
+        }
     }
+}
+
+fn select_ico_entry(ico_bytes: &[u8], target_size: u16) -> Option<&[u8]> {
+    let header = ico_bytes.get(0..6)?;
+    let reserved = u16::from_le_bytes([*header.first()?, *header.get(1)?]);
+    let ico_type = u16::from_le_bytes([*header.get(2)?, *header.get(3)?]);
+    let count = usize::from(u16::from_le_bytes([*header.get(4)?, *header.get(5)?]));
+    if reserved != 0 || ico_type != 1 || count == 0 {
+        return None;
+    }
+
+    let mut best_ge: Option<(u16, u16, &[u8])> = None;
+    let mut best_lt: Option<(u16, u16, &[u8])> = None;
+
+    for i in 0..count {
+        let entry_start = 6_usize.checked_add(i.checked_mul(16)?)?;
+        let entry_end = entry_start.checked_add(16)?;
+        let entry = ico_bytes.get(entry_start..entry_end)?;
+
+        let raw_w = *entry.first()?;
+        let raw_h = *entry.get(1)?;
+        let width = if raw_w == 0 { 256 } else { u16::from(raw_w) };
+        let height = if raw_h == 0 { 256 } else { u16::from(raw_h) };
+        let dim = width.max(height);
+        let bpp = u16::from_le_bytes([*entry.get(6)?, *entry.get(7)?]);
+        let size = u32::from_le_bytes([
+            *entry.get(8)?,
+            *entry.get(9)?,
+            *entry.get(10)?,
+            *entry.get(11)?,
+        ]) as usize;
+        let offset = u32::from_le_bytes([
+            *entry.get(12)?,
+            *entry.get(13)?,
+            *entry.get(14)?,
+            *entry.get(15)?,
+        ]) as usize;
+        let img_end = offset.checked_add(size)?;
+        let slice = ico_bytes.get(offset..img_end)?;
+
+        if dim >= target_size {
+            let replace = match best_ge {
+                None => true,
+                Some((best_dim, best_bpp, _)) => {
+                    dim < best_dim || (dim == best_dim && bpp > best_bpp)
+                }
+            };
+            if replace {
+                best_ge = Some((dim, bpp, slice));
+            }
+        } else {
+            let replace = match best_lt {
+                None => true,
+                Some((best_dim, best_bpp, _)) => {
+                    dim > best_dim || (dim == best_dim && bpp > best_bpp)
+                }
+            };
+            if replace {
+                best_lt = Some((dim, bpp, slice));
+            }
+        }
+    }
+
+    best_ge.or(best_lt).map(|(_, _, slice)| slice)
+}
+
+fn load_tray_icon(hinstance: HINSTANCE) -> (HICON, bool) {
+    // SAFETY: Queries standard small-icon pixel dimensions for the notification area.
+    let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    // SAFETY: Queries standard small-icon pixel dimensions for the notification area.
+    let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+    let target = u16::try_from(cx.max(cy)).unwrap_or(32);
+
+    if let Some(bytes) = select_ico_entry(TRAY_ICON_ICO, target) {
+        // SAFETY: `bytes` is a bounded PNG/BMP slice from the embedded Concept A `.ico`.
+        if let Ok(icon) =
+            unsafe { CreateIconFromResourceEx(bytes, true, 0x0003_0000, cx, cy, LR_DEFAULTCOLOR) }
+        {
+            if !icon.is_invalid() {
+                return (icon, true);
+            }
+        }
+    }
+
+    // SAFETY: Fallback to the icon resource embedded into the executable by `tauri-build`.
+    if let Ok(icon) = unsafe { LoadIconW(hinstance, IDI_APPLICATION) } {
+        if !icon.is_invalid() {
+            return (icon, false);
+        }
+    }
+
+    // SAFETY: Final fallback to the stock Windows application icon.
+    let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+    (icon, false)
+}
+
+fn add_tray_icon(hwnd: HWND, hicon: HICON, tooltip: &str) -> bool {
+    let nid = NOTIFYICONDATAW {
+        cbSize: u32::try_from(std::mem::size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY_CALLBACK,
+        hIcon: hicon,
+        szTip: encode_tooltip(tooltip),
+        ..Default::default()
+    };
+
+    // SAFETY: Registers the tray icon for `hwnd`.
+    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
+    TRAY_ADDED.store(added, Ordering::Release);
+    added
 }
 
 fn encode_tooltip(text: &str) -> [u16; 128] {
@@ -290,6 +416,18 @@ pub fn notify_observer_set_autocorrect(autocorrect: bool) {
     send_command(ObserverCommand::SetAutocorrect(autocorrect));
 }
 
+/// Signals an already-running Ligature instance to show and focus its Settings window.
+pub fn wake_existing_settings_window() {
+    // SAFETY: Searches for our own tray message window class created in this user session.
+    let Ok(hwnd) = (unsafe { FindWindowW(w!("LigatureTrayWindowClass"), PCWSTR::null()) }) else {
+        return;
+    };
+    if !hwnd.0.is_null() {
+        // SAFETY: Posts custom wake notification asynchronously to the running instance's tray HWND.
+        let _ = unsafe { PostMessageW(hwnd, WM_WAKE_SETTINGS, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 /// Signals an active Win32 tray loop (e.g. during Tauri shell shutdown) to exit cleanly.
 pub fn request_tray_shutdown() {
     TRAY_SHUTDOWN_REQUESTED.store(true, Ordering::Release);
@@ -406,8 +544,16 @@ unsafe extern "system" fn tray_wnd_proc(
             let event = u32::try_from(l_param.0 & 0xFFFF).unwrap_or(0);
             if event == WM_RBUTTONUP {
                 show_context_menu(hwnd);
+            } else if event == WM_LBUTTONUP {
+                if has_open_settings_hook() {
+                    invoke_open_settings_hook();
+                }
             } else if event == WM_LBUTTONDBLCLK {
-                send_command(ObserverCommand::TogglePause);
+                if has_open_settings_hook() {
+                    invoke_open_settings_hook();
+                } else {
+                    send_command(ObserverCommand::TogglePause);
+                }
             }
             LRESULT(0)
         }
@@ -439,6 +585,10 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_WAKE_SETTINGS => {
+            invoke_open_settings_hook();
+            LRESULT(0)
+        }
         WM_SHUTDOWN_TRAY => {
             send_command(ObserverCommand::Quit);
             // SAFETY: `hwnd` is our owned message window.
@@ -458,8 +608,26 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
-        // SAFETY: Standard Win32 default window procedure forwarding.
-        _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
+        _ => {
+            let tc = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+            if tc != 0 && msg == tc {
+                let icon_raw = TRAY_HICON.load(Ordering::Acquire);
+                if icon_raw != 0 {
+                    let hicon = HICON(icon_raw as *mut core::ffi::c_void);
+                    let state = TRAY_STATE.load(Ordering::Acquire);
+                    let snap = SHARED_METRICS
+                        .get()
+                        .map(|s| s.snapshot())
+                        .unwrap_or_default();
+                    let ctx_info = current_tray_context();
+                    let tip = build_tooltip_text(state, ctx_info.pause_reason, snap);
+                    let _ = add_tray_icon(hwnd, hicon, &tip);
+                }
+                return LRESULT(0);
+            }
+            // SAFETY: Standard Win32 default window procedure forwarding.
+            unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+        }
     }
 }
 
@@ -567,8 +735,12 @@ pub fn run_tray_app_with_hooks(
 
     // SAFETY: `GetModuleHandleW(None)` retrieves the current process module.
     let hinstance = unsafe { GetModuleHandleW(None) }
-        .map(windows::Win32::Foundation::HINSTANCE::from)
+        .map(HINSTANCE::from)
         .unwrap_or_default();
+
+    // SAFETY: Registers the standard Explorer restart broadcast message.
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    TASKBAR_CREATED_MSG.store(taskbar_created, Ordering::Release);
 
     let class_name = w!("LigatureTrayWindowClass");
     let wc = WNDCLASSW {
@@ -620,25 +792,13 @@ pub fn run_tray_app_with_hooks(
         "Ligature — Observe (0 keys)"
     };
 
-    // SAFETY: `LoadIconW(None, IDI_APPLICATION)` loads a stock application icon.
-    let hicon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
-    let nid = NOTIFYICONDATAW {
-        cbSize: u32::try_from(std::mem::size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
-        hWnd: hwnd,
-        uID: TRAY_ICON_ID,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-        uCallbackMessage: WM_TRAY_CALLBACK,
-        hIcon: hicon,
-        szTip: encode_tooltip(initial_tip),
-        ..Default::default()
-    };
-
-    // SAFETY: Registers the tray icon for `hwnd`.
-    let tray_added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
+    let (hicon, icon_owned) = load_tray_icon(hinstance);
+    TRAY_HICON.store(hicon.0 as usize, Ordering::Release);
+    let _ = add_tray_icon(hwnd, hicon, initial_tip);
     let _guard = TrayIconGuard {
         hwnd,
         hotkey_registered: hotkey_ok,
-        tray_added,
+        owned_icon: icon_owned.then_some(hicon),
     };
 
     // SAFETY: Periodic tooltip refresh timer (1 s).
@@ -1100,5 +1260,43 @@ mod tests {
             build_tooltip_text(STATE_FAIL_OPEN, None, snap),
             "Ligature — Paused (Fail-Open)"
         );
+    }
+
+    #[test]
+    fn embedded_ico_selects_expected_sizes() {
+        let icon_16 = match select_ico_entry(TRAY_ICON_ICO, 16) {
+            Some(bytes) => bytes,
+            None => panic!("expected 16x16 frame in icon.ico"),
+        };
+        assert_eq!(icon_16.len(), 646);
+        assert_eq!(icon_16.get(0..4), Some(b"\x89PNG".as_slice()));
+
+        let icon_24 = match select_ico_entry(TRAY_ICON_ICO, 24) {
+            Some(bytes) => bytes,
+            None => panic!("expected >=24 frame in icon.ico"),
+        };
+        assert_eq!(icon_24.len(), 1459);
+        assert_eq!(icon_24.get(0..4), Some(b"\x89PNG".as_slice()));
+
+        let icon_32 = match select_ico_entry(TRAY_ICON_ICO, 32) {
+            Some(bytes) => bytes,
+            None => panic!("expected 32x32 frame in icon.ico"),
+        };
+        assert_eq!(icon_32.len(), 1459);
+        assert_eq!(icon_32.get(0..4), Some(b"\x89PNG".as_slice()));
+
+        assert!(select_ico_entry(&[], 16).is_none());
+        assert!(select_ico_entry(&[0, 0, 2, 0, 1, 0], 16).is_none());
+        assert!(select_ico_entry(&[0, 0, 1, 0, 0, 0], 16).is_none());
+        assert!(select_ico_entry(&[0, 0, 1, 0, 1, 0, 16, 16], 16).is_none());
+    }
+
+    #[test]
+    fn load_tray_icon_creates_valid_custom_handle() {
+        let (icon, owned) = load_tray_icon(HINSTANCE::default());
+        assert!(owned, "expected custom Concept A icon handle from icon.ico");
+        assert!(!icon.is_invalid(), "expected valid HICON handle");
+        // SAFETY: `icon` is an owned handle returned by `load_tray_icon`.
+        let _ = unsafe { DestroyIcon(icon) };
     }
 }
