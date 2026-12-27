@@ -27,6 +27,9 @@ export interface StatusDto {
   networkActivity: boolean;
   ledgerEnabled: boolean;
   dictionaryWords: number;
+  fixesApplied: number;
+  charsSaved: number;
+  recentApps: string[];
 }
 
 export interface AppRuleDto {
@@ -53,12 +56,17 @@ export interface NeverCorrectDto {
 export interface EngineOptionsDto {
   strength: Strength;
   suggestOnlyGlobal: boolean;
+  enableEnGb: boolean;
   enableEnNg: boolean;
   enablePcm: boolean;
   sentenceCapitalisation: boolean;
   capslockFix: boolean;
   doubleSpacePeriod: boolean;
+  smartPunctuation: boolean;
   diacriticsHelper: boolean;
+  wordSuggestions: boolean;
+  doubleWordFix: boolean;
+  typographicSymbols: boolean;
   theme: ThemeMode;
   dyslexiaFont: boolean;
   hotkey: string;
@@ -110,6 +118,9 @@ export interface TestFieldResult {
     candidate: string;
     startOffset: number;
     endOffset: number;
+    kind?: "correction" | "completion" | "nextWord";
+    appendSpace?: boolean;
+    alternatives?: string[];
   } | null;
   undoNotice: string | null;
   undoneWord: string | null;

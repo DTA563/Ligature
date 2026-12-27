@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ContrastView } from "./components/ContrastView";
 import { OnboardingWizard } from "./components/OnboardingWizard";
+import { InkRibbon } from "./components/InkRibbon";
 import { StandalonePillView } from "./components/Pill";
 import { TrayFlyout } from "./components/TrayFlyout";
 import { ipcClient } from "./ipc/client";
@@ -63,18 +64,26 @@ const DEFAULT_STATUS: StatusDto = {
   bufferedChars: 0,
   networkActivity: false,
   ledgerEnabled: false,
-  dictionaryWords: 48934,
+  dictionaryWords: 65523,
+  fixesApplied: 0,
+  charsSaved: 0,
+  recentApps: [],
 };
 
 const DEFAULT_OPTIONS: EngineOptionsDto = {
   strength: "standard",
   suggestOnlyGlobal: false,
+  enableEnGb: true,
   enableEnNg: true,
   enablePcm: true,
   sentenceCapitalisation: true,
   capslockFix: true,
   doubleSpacePeriod: false,
+  smartPunctuation: false,
   diacriticsHelper: true,
+  wordSuggestions: true,
+  doubleWordFix: true,
+  typographicSymbols: true,
   theme: "system",
   dyslexiaFont: false,
   hotkey: "Ctrl+Alt+P",
@@ -148,8 +157,17 @@ export function App() {
     DEFAULT_STARTUP_STATE,
   );
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [statusPulse, setStatusPulse] = useState(false);
+  const lastFixesRef = useRef(0);
   const navRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const optionsChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  useEffect(() => {
+    if (status.fixesApplied > lastFixesRef.current) {
+      setStatusPulse(true);
+    }
+    lastFixesRef.current = status.fixesApplied;
+  }, [status.fixesApplied]);
 
   const reportError = useCallback((err: unknown) => {
     const message =
@@ -341,7 +359,10 @@ export function App() {
       <aside className="sidebar" aria-label="Settings navigation">
         <div>
           <div className="brand">
-            <div className="brand-mark">Ligature</div>
+            <div className="brand-mark">
+              <InkRibbon width={28} height={16} />
+              <span>Ligature</span>
+            </div>
             <div className="brand-tagline">Paper &amp; ink, offline</div>
           </div>
 
@@ -366,7 +387,11 @@ export function App() {
 
         <div className="sidebar-footer">
           <div className="status-pill">
-            <span className={`status-dot ${statusDotClass}`} aria-hidden="true" />
+            <span
+              className={`status-dot ${statusDotClass} ${statusPulse ? "is-pulse" : ""}`}
+              aria-hidden="true"
+              onAnimationEnd={() => setStatusPulse(false)}
+            />
             <span>
               {!status.enabled
                 ? "Paused"
@@ -399,6 +424,7 @@ export function App() {
             status={status}
             options={options}
             ledger={ledger}
+            words={words}
             onToggleEnabled={handleToggleEnabled}
             onToggleLedger={async (enabled) => {
               try {
@@ -414,6 +440,16 @@ export function App() {
               try {
                 const nextLedger = await ipcClient.undoLedgerEntry(id);
                 setLedger(nextLedger);
+              } catch (err) {
+                reportError(err);
+              }
+            }}
+            onPromoteKeptWord={async (word) => {
+              try {
+                const nextWords = await ipcClient.addWord(word, "personal");
+                setWords(nextWords);
+                const nextStatus = await ipcClient.getStatus();
+                setStatus(nextStatus);
               } catch (err) {
                 reportError(err);
               }
@@ -438,6 +474,7 @@ export function App() {
         {activeTab === "apps" && (
           <AppsScreen
             apps={apps}
+            recentApps={status.recentApps}
             onSetMode={async (exe: string, mode: AppMode) => {
               try {
                 const nextApps = await ipcClient.setMode(exe, mode);
@@ -502,6 +539,28 @@ export function App() {
                 reportError(err);
               }
             }}
+            onUpsertSnippetsBatch={async (batch) => {
+              try {
+                const count = await ipcClient.upsertSnippetsBatch(batch);
+                const nextSnippets = await ipcClient.listSnippets();
+                setSnippets(nextSnippets);
+                return count;
+              } catch (err) {
+                reportError(err);
+                return 0;
+              }
+            }}
+            onRemoveSnippetsBatch={async (triggers) => {
+              try {
+                const count = await ipcClient.removeSnippetsBatch(triggers);
+                const nextSnippets = await ipcClient.listSnippets();
+                setSnippets(nextSnippets);
+                return count;
+              } catch (err) {
+                reportError(err);
+                return 0;
+              }
+            }}
             onUpdateOptions={handleUpdateOptions}
           />
         )}
@@ -529,6 +588,10 @@ export function App() {
               }
             }}
             onExportSettings={() => ipcClient.exportSettingsJson()}
+            onImportSettings={async (json) => {
+              await ipcClient.importSettingsJson(json);
+              await refreshAll();
+            }}
             onWipeEverything={async () => {
               try {
                 await ipcClient.wipeEverything();

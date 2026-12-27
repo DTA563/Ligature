@@ -60,6 +60,57 @@ const EAGER_EXTRA_TYPOS: Record<string, string> = {
   becuase: "because",
 };
 
+const EN_GB_WORDS = new Set([
+  "colour", "colours", "coloured", "colourful", "behaviour", "behaviours",
+  "behavioural", "favour", "favours", "favoured", "favourite", "favourites",
+  "organise", "organised", "organising", "organisation", "centre", "centres",
+  "centred", "metre", "metres", "litre", "litres", "theatre", "programme",
+  "programmes", "defence", "offence", "licence", "practise", "grey", "cheque",
+  "tyre", "honour", "labour", "neighbour", "flavour", "harbour", "travelling",
+  "travelled", "cancelled", "cancelling", "realise", "recognise", "analyse",
+  "apologise", "summarise", "optimise", "customise", "authorise",
+]);
+
+const SPLIT_WORDS: Record<string, string> = {
+  alot: "a lot",
+  atleast: "at least",
+  incase: "in case",
+  thankyou: "thank you",
+  aswell: "as well",
+  infact: "in fact",
+  eachother: "each other",
+  nevermind: "never mind",
+  highschool: "high school",
+  noone: "no one",
+  inspite: "in spite",
+  abit: "a bit",
+  infront: "in front",
+  alittle: "a little",
+  ofcourse: "of course",
+  eventhough: "even though",
+  rightnow: "right now",
+  sortof: "sort of",
+  kindof: "kind of",
+  outof: "out of",
+  goodmorning: "good morning",
+  goodnight: "good night",
+  goodafternoon: "good afternoon",
+  bestfriend: "best friend",
+  everytime: "every time",
+};
+
+const COMP_PREV = new Set([
+  "better", "more", "less", "rather", "other", "greater", "higher", "lower",
+  "bigger", "smaller", "faster", "slower", "earlier", "later", "older",
+  "younger", "worse", "further", "farther", "longer", "shorter", "stronger",
+  "weaker", "easier", "harder", "closer", "cheaper", "richer", "smarter",
+]);
+const FORM_PREV = new Set([
+  "away", "apart", "aside", "heard", "coming", "borrowed", "recovering",
+  "suffering", "far", "escaped", "prevented", "protected", "returned",
+]);
+const MODAL_PREV = new Set(["should", "could", "would", "must", "might"]);
+
 const EN_NG_WORDS = new Set([
   "abeg",
   "wahala",
@@ -113,6 +164,19 @@ const DIACRITIC_MAP: Record<string, string> = {
 const MAX_BUFFER_CHARS = 32;
 const MAX_LEDGER_ENTRIES = 50;
 
+const DOUBLE_WORD_SET = new Set([
+  "the", "a", "an", "and", "to", "of", "in", "is", "it", "for", "on", "with",
+  "at", "by", "my", "you", "i", "be", "are", "was", "this", "from", "or", "as", "we",
+]);
+
+const TYPOGRAPHIC_SYMBOLS: Record<string, string> = {
+  "--": "—",
+  "->": "→",
+  "<-": "←",
+  "<->": "↔",
+  "=>": "⇒",
+};
+
 interface MockState {
   enabled: boolean;
   autocorrectEnabled: boolean;
@@ -121,6 +185,9 @@ interface MockState {
   bufferedChars: number;
   ledgerEnabled: boolean;
   launchAtStartup: boolean;
+  fixesApplied: number;
+  charsSaved: number;
+  recentApps: string[];
   nextLedgerId: number;
   options: EngineOptionsDto;
   appRules: AppRuleDto[];
@@ -139,16 +206,24 @@ function createInitialState(): MockState {
     bufferedChars: 0,
     ledgerEnabled: false,
     launchAtStartup: true,
+    fixesApplied: 0,
+    charsSaved: 0,
+    recentApps: ["notepad.exe", "winword.exe", "slack.exe"],
     nextLedgerId: 1,
     options: {
       strength: "standard",
       suggestOnlyGlobal: false,
+      enableEnGb: true,
       enableEnNg: true,
       enablePcm: true,
       sentenceCapitalisation: true,
       capslockFix: true,
       doubleSpacePeriod: false,
+      smartPunctuation: false,
       diacriticsHelper: true,
+      wordSuggestions: true,
+      doubleWordFix: true,
+      typographicSymbols: true,
       theme: "system",
       dyslexiaFont: false,
       hotkey: "Ctrl+Alt+P",
@@ -242,9 +317,16 @@ function applyDiacriticShortcut(word: string): string | null {
 
 function expandSnippetBody(snippet: SnippetDto): string {
   if (!snippet.allowVars) return snippet.body;
+  const now = new Date();
+  const iso = dateStamp();
+  const year = String(now.getFullYear());
+  const day = now.toLocaleDateString("en-US", { weekday: "long" });
   return snippet.body
-    .replaceAll("{date}", dateStamp())
+    .replaceAll("{date}", iso)
+    .replaceAll("{isodate}", iso)
     .replaceAll("{time}", nowLabel())
+    .replaceAll("{day}", day)
+    .replaceAll("{year}", year)
     .replaceAll("{clipboard}", "clipboard-text");
 }
 
@@ -322,9 +404,11 @@ function computeActiveMode(): AppMode {
 }
 
 function computeDictionaryCount(): number {
-  const baseCount = 48_200;
+  const baseCount = 65_000;
   const packBonus =
-    (state.options.enableEnNg ? 420 : 0) + (state.options.enablePcm ? 310 : 0);
+    (state.options.enableEnGb ? 246 : 0) +
+    (state.options.enableEnNg ? 186 : 0) +
+    (state.options.enablePcm ? 91 : 0);
   return baseCount + packBonus + state.userWords.length;
 }
 
@@ -363,6 +447,9 @@ export const mockBackend = {
       networkActivity: false,
       ledgerEnabled: state.ledgerEnabled,
       dictionaryWords: computeDictionaryCount(),
+      fixesApplied: state.fixesApplied,
+      charsSaved: state.charsSaved,
+      recentApps: [...state.recentApps],
     };
   },
 
@@ -450,6 +537,32 @@ export const mockBackend = {
     return this.listSnippets();
   },
 
+  upsertSnippetsBatch(snippets: SnippetDto[]): number {
+    let count = 0;
+    for (const snippet of snippets.slice(0, 500)) {
+      const trigger = snippet.trigger.trim();
+      const body = snippet.body.slice(0, 1024);
+      if (!trigger || !body.trim()) continue;
+      this.upsertSnippet({ trigger, body, allowVars: Boolean(snippet.allowVars) });
+      count += 1;
+    }
+    return count;
+  },
+
+  removeSnippetsBatch(triggers: string[]): number {
+    const drop = new Set(
+      triggers
+        .slice(0, 500)
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean),
+    );
+    const before = state.snippets.length;
+    state.snippets = state.snippets.filter(
+      (s) => !drop.has(s.trigger.toLowerCase()),
+    );
+    return Math.max(0, before - state.snippets.length);
+  },
+
   listSnippets(): SnippetDto[] {
     return state.snippets.map((s) => ({ ...s }));
   },
@@ -509,6 +622,50 @@ export const mockBackend = {
     state.ledger = [];
     state.ledgerEnabled = false;
     state.bufferedChars = 0;
+    state.fixesApplied = 0;
+    state.charsSaved = 0;
+    state.recentApps = [];
+  },
+
+  importSettingsJson(json: string): void {
+    if (json.length > 256 * 1024) {
+      throw new Error("settings file exceeds 256 KiB limit");
+    }
+    const parsed = JSON.parse(json) as Partial<SettingsExportDto>;
+    if (!parsed || typeof parsed !== "object" || !parsed.options) {
+      throw new Error("invalid settings JSON: missing options");
+    }
+    state.options = { ...state.options, ...parsed.options };
+    state.autocorrectEnabled = !state.options.suggestOnlyGlobal;
+    if (Array.isArray(parsed.appRules)) {
+      for (const rule of parsed.appRules.slice(0, 500)) {
+        if (rule?.exe && rule?.mode) this.setMode(rule.exe, rule.mode);
+      }
+    }
+    if (Array.isArray(parsed.userWords)) {
+      for (const entry of parsed.userWords.slice(0, 500)) {
+        if (entry?.word) this.addWord(entry.word, entry.kind ?? "personal");
+      }
+    }
+    if (Array.isArray(parsed.snippets)) {
+      for (const snippet of parsed.snippets.slice(0, 500)) {
+        if (snippet?.trigger && snippet?.body) this.upsertSnippet(snippet);
+      }
+    }
+    if (Array.isArray(parsed.neverCorrect)) {
+      for (const nc of parsed.neverCorrect.slice(0, 500)) {
+        const w = nc?.word?.trim().toLowerCase();
+        if (!w) continue;
+        if (
+          !state.neverCorrect.some(
+            (existing) =>
+              existing.word.toLowerCase() === w && existing.app === (nc.app ?? null),
+          )
+        ) {
+          state.neverCorrect = [...state.neverCorrect, { word: w, app: nc.app ?? null }];
+        }
+      }
+    }
   },
 
   getLaunchAtStartup(): StartupStateDto {
@@ -591,6 +748,61 @@ export const mockBackend = {
       };
     }
 
+    // Ellipsis (`...` -> `…`) under typographic symbols.
+    if (
+      state.options.typographicSymbols &&
+      !state.options.suggestOnlyGlobal &&
+      nextText.length === previousText.length + 1 &&
+      nextText.endsWith("...")
+    ) {
+      state.bufferedChars = 0;
+      const beforeDots = nextText.slice(0, -3);
+      state.fixesApplied += 1;
+      state.charsSaved += 2;
+      return {
+        text: `${beforeDots}…`,
+        bufferedChars: 0,
+        appliedFix: {
+          original: "...",
+          replacement: "…",
+          appId,
+          startOffset: beforeDots.length,
+          endOffset: beforeDots.length + 1,
+        },
+        suggestion: null,
+        undoNotice: null,
+        undoneWord: null,
+      };
+    }
+
+    // Opt-in smart punctuation spacing (`word ,` -> `word,`).
+    if (
+      state.options.smartPunctuation &&
+      !state.options.suggestOnlyGlobal &&
+      nextText.length === previousText.length + 1 &&
+      /[\p{L}\p{N}] [,.?!]$/u.test(nextText)
+    ) {
+      state.bufferedChars = 0;
+      const punct = nextText.slice(-1);
+      const beforeSpace = nextText.slice(0, -2);
+      state.fixesApplied += 1;
+      state.charsSaved += 1;
+      return {
+        text: `${beforeSpace}${punct}`,
+        bufferedChars: 0,
+        appliedFix: {
+          original: ` ${punct}`,
+          replacement: punct,
+          appId,
+          startOffset: beforeSpace.length,
+          endOffset: beforeSpace.length + 1,
+        },
+        suggestion: null,
+        undoNotice: null,
+        undoneWord: null,
+      };
+    }
+
     // Track current active word length honestly up to 32 chars.
     const trailingWordMatch = nextText.match(/([^\s.,!?;:()[\]{}"']+)$/);
     if (trailingWordMatch) {
@@ -647,12 +859,17 @@ export const mockBackend = {
     }
 
     const [, prefix, rawWord, boundary] = boundaryMatch;
-    // Strip trailing dot only if not using diacritic helper.
+    // Strip trailing dot only if not using single-char non-'i' diacritic helper.
     let word = rawWord;
     let extraTrailing = "";
     if (
       word.endsWith(".") &&
-      !(state.options.diacriticsHelper && applyDiacriticShortcut(word))
+      !(
+        state.options.diacriticsHelper &&
+        word.length === 2 &&
+        word.charAt(0).toLowerCase() !== "i" &&
+        applyDiacriticShortcut(word)
+      )
     ) {
       word = word.slice(0, -1);
       extraTrailing = ".";
@@ -679,6 +896,7 @@ export const mockBackend = {
         (entry.app === null || entry.app === appId),
     );
     const isLocalPack =
+      (state.options.enableEnGb && EN_GB_WORDS.has(lower)) ||
       (state.options.enableEnNg && EN_NG_WORDS.has(lower)) ||
       (state.options.enablePcm && PCM_WORDS.has(lower));
 
@@ -697,14 +915,62 @@ export const mockBackend = {
     const atSentenceStart =
       trimmedPrefix.length === 0 || /[.!?]$/.test(trimmedPrefix);
 
+    const suggestMode =
+      input.suggestOnlyOverride ?? state.options.suggestOnlyGlobal;
+
     let candidate: string | null = null;
 
-    // 1. Snippets
+    // 0. Typographic shortcuts (`--` -> `—`, `->` -> `→`, exact token only)
+    if (
+      state.options.typographicSymbols &&
+      word in TYPOGRAPHIC_SYMBOLS &&
+      /^\s+$/.test(boundary)
+    ) {
+      candidate = TYPOGRAPHIC_SYMBOLS[word];
+    }
+
+    // 0.5. Accidental double-word collapse (`the the ` -> `the `)
+    if (
+      !candidate &&
+      !suggestMode &&
+      state.options.doubleWordFix &&
+      DOUBLE_WORD_SET.has(lower) &&
+      prefix.endsWith(" ")
+    ) {
+      const prevMatch = prefix.trimEnd().match(/([^\s]+)$/);
+      if (prevMatch && prevMatch[1].toLowerCase() === lower) {
+        const basePrefix = prefix.slice(0, -1);
+        const updatedText = `${basePrefix}${extraTrailing}${boundary}`;
+        state.fixesApplied += 1;
+        state.charsSaved += word.length;
+        pushLedgerEntry(word, "", appId, "fixed");
+        return {
+          text: updatedText,
+          bufferedChars: 0,
+          appliedFix: {
+            original: ` ${word}`,
+            replacement: "",
+            appId,
+            startOffset: basePrefix.length,
+            endOffset: basePrefix.length,
+          },
+          suggestion: null,
+          undoNotice: null,
+          undoneWord: null,
+        };
+      }
+    }
+
+    // 1. Snippets (case-preserving for lowercase triggers)
     const matchedSnippet = state.snippets.find(
-      (s) => s.trigger.toLowerCase() === lower,
+      (s) => s.trigger === word || s.trigger.toLowerCase() === lower,
     );
-    if (matchedSnippet) {
-      candidate = expandSnippetBody(matchedSnippet);
+    if (!candidate && matchedSnippet) {
+      const expanded = expandSnippetBody(matchedSnippet);
+      candidate =
+        word !== lower && matchedSnippet.trigger === lower
+          ? applyCasingLike(word, expanded)
+          : expanded;
     }
 
     // 2. Yoruba / Igbo diacritics helper
@@ -723,10 +989,22 @@ export const mockBackend = {
       }
     }
 
-    // 4. Contractions & typos (skip URLs, emails, code identifiers, proper nouns)
+    // 4. Contractions, split words, contextual fixes & typos (skip URLs, emails, code identifiers, proper nouns)
+    const prevWordMatch = prefix.endsWith(" ")
+      ? prefix.trimEnd().match(/([^\s]+)$/)
+      : null;
+    const prevWordLower = prevWordMatch ? prevWordMatch[1].toLowerCase() : null;
     if (!candidate && !shouldSkipToken(word, atSentenceStart)) {
       if (lower in CONTRACTIONS) {
         candidate = applyCasingLike(word, CONTRACTIONS[lower]);
+      } else if (lower in SPLIT_WORDS) {
+        candidate = applyCasingLike(word, SPLIT_WORDS[lower]);
+      } else if (prevWordLower && lower === "then" && COMP_PREV.has(prevWordLower)) {
+        candidate = applyCasingLike(word, "than");
+      } else if (prevWordLower && lower === "form" && FORM_PREV.has(prevWordLower)) {
+        candidate = applyCasingLike(word, "from");
+      } else if (prevWordLower && lower === "of" && MODAL_PREV.has(prevWordLower)) {
+        candidate = applyCasingLike(word, "have");
       } else if (lower in BASE_TYPOS) {
         candidate = applyCasingLike(word, BASE_TYPOS[lower]);
       } else if (
@@ -759,9 +1037,6 @@ export const mockBackend = {
       };
     }
 
-    const suggestMode =
-      input.suggestOnlyOverride ?? state.options.suggestOnlyGlobal;
-
     const startOffset = prefix.length;
     if (suggestMode) {
       return {
@@ -780,6 +1055,10 @@ export const mockBackend = {
     }
 
     const updatedText = `${prefix}${candidate}${extraTrailing}${boundary}`;
+    state.fixesApplied += 1;
+    state.charsSaved += candidate.startsWith(word)
+      ? Math.max(0, candidate.length - word.length)
+      : word.length;
     pushLedgerEntry(word, candidate, appId, "fixed");
 
     return {
@@ -805,17 +1084,28 @@ export const mockBackend = {
       candidate: string;
       startOffset: number;
       endOffset: number;
+      kind?: "correction" | "completion" | "nextWord";
+      appendSpace?: boolean;
+      alternatives?: string[];
     },
   ): { text: string; ledgerUpdated: boolean } {
     const before = text.slice(0, suggestion.startOffset);
     const after = text.slice(suggestion.endOffset);
-    const nextText = `${before}${suggestion.candidate}${after}`;
-    pushLedgerEntry(
-      suggestion.original,
-      suggestion.candidate,
-      "ligature-sandbox",
-      "fixed",
-    );
+    const needsSpace =
+      Boolean(suggestion.appendSpace) && !/^\s/.test(after);
+    const nextText = `${before}${suggestion.candidate}${needsSpace ? " " : ""}${after}`;
+    state.fixesApplied += 1;
+    state.charsSaved += suggestion.candidate.startsWith(suggestion.original)
+      ? Math.max(0, suggestion.candidate.length - suggestion.original.length)
+      : suggestion.original.length;
+    if (suggestion.original) {
+      pushLedgerEntry(
+        suggestion.original,
+        suggestion.candidate,
+        "ligature-sandbox",
+        "fixed",
+      );
+    }
     return { text: nextText, ledgerUpdated: state.ledgerEnabled };
   },
 };

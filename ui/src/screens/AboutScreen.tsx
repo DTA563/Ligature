@@ -1,3 +1,5 @@
+import { InkRibbon } from "../components/InkRibbon";
+
 interface AboutScreenProps {
   dictionaryWords: number;
   onReplayOnboarding: () => void;
@@ -11,10 +13,13 @@ export function AboutScreen({
     <section aria-labelledby="about-heading">
       <header className="page-header">
         <div>
-          <h1 id="about-heading" className="heading">
-            About Ligature
-          </h1>
-          <p className="subtitle">
+          <div style={{ display: "flex", alignItems: "center", gap: "0.55rem" }}>
+            <InkRibbon width={34} height={19} />
+            <h1 id="about-heading" className="heading" style={{ margin: 0 }}>
+              About Ligature
+            </h1>
+          </div>
+          <p className="subtitle" style={{ marginTop: "0.25rem" }}>
             Ligature v0.1.1 &bull; Dual-licensed under MIT / Apache-2.0
           </p>
         </div>

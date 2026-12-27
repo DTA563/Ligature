@@ -105,6 +105,18 @@ export const ipcClient = {
     );
   },
 
+  upsertSnippetsBatch(snippets: SnippetDto[]): Promise<number> {
+    return invokeIpc("upsert_snippets_batch", { snippets }, () =>
+      mockBackend.upsertSnippetsBatch(snippets),
+    );
+  },
+
+  removeSnippetsBatch(triggers: string[]): Promise<number> {
+    return invokeIpc("remove_snippets_batch", { triggers }, () =>
+      mockBackend.removeSnippetsBatch(triggers),
+    );
+  },
+
   listSnippets(): Promise<SnippetDto[]> {
     return invokeIpc("list_snippets", undefined, () =>
       mockBackend.listSnippets(),
@@ -162,6 +174,12 @@ export const ipcClient = {
     return raw;
   },
 
+  importSettingsJson(json: string): Promise<void> {
+    return invokeIpc("import_settings_json", { json }, () => {
+      mockBackend.importSettingsJson(json);
+    });
+  },
+
   getOnboardingCompleted(): Promise<boolean> {
     return invokeIpc("get_onboarding_completed", undefined, () => {
       try {
@@ -211,6 +229,9 @@ export const ipcClient = {
       candidate: string;
       startOffset: number;
       endOffset: number;
+      kind?: "correction" | "completion" | "nextWord";
+      appendSpace?: boolean;
+      alternatives?: string[];
     },
   ): Promise<{ text: string; ledgerUpdated: boolean }> {
     return invokeIpc(

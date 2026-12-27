@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { Pill } from "./components/Pill";
 import { mockBackend } from "./ipc/mockBackend";
+import { useCountUp } from "./motion";
 
 function setQuery(search: string): void {
   window.history.replaceState({}, "", `/${search}`);
@@ -393,5 +394,112 @@ describe("Ligature Paper & Ink UI", () => {
       window.matchMedia = originalMatchMedia;
       vi.useRealTimers();
     }
+  });
+
+  it("renders multi-candidate Pill badge & alternatives and adds starter snippets", async () => {
+    const onAccept = vi.fn();
+    const onDismiss = vi.fn();
+    render(
+      <Pill
+        candidate="disappointed"
+        alternatives={["disappointing", "disappear"]}
+        kind="completion"
+        visible
+        onAccept={onAccept}
+        onDismiss={onDismiss}
+      />,
+    );
+    expect(screen.getByText("Complete")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Accept alternative disappointing" })).toBeInTheDocument();
+    expect(screen.getByText("Ctrl+2")).toBeInTheDocument();
+    expect(screen.getByText("Ctrl+3")).toBeInTheDocument();
+
+    window.localStorage.setItem("ligature.onboardingDone", "1");
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Dictionary" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add starter snippets" }));
+    expect(await screen.findByText("/naira")).toBeInTheDocument();
+    expect(screen.getByText("₦")).toBeInTheDocument();
+  });
+
+  it("jumps useCountUp straight to target under prefers-reduced-motion", () => {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes("prefers-reduced-motion"),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    function CounterProbe({ value }: { value: number }) {
+      const shown = useCountUp(value, 600);
+      return <span data-testid="counter-probe">{shown}</span>;
+    }
+
+    try {
+      const { rerender } = render(<CounterProbe value={0} />);
+      expect(screen.getByTestId("counter-probe")).toHaveTextContent("0");
+      rerender(<CounterProbe value={42} />);
+      expect(screen.getByTestId("counter-probe")).toHaveTextContent("42");
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
+
+  it("promotes Ledger Kept words, toggles en-GB and smart punctuation, and manages the 70-entry shorthand pack", async () => {
+    window.localStorage.setItem("ligature.onboardingDone", "1");
+    render(<App />);
+
+    const ledgerSwitch = await screen.findByRole("switch", {
+      name: /Keep a short list of recent fixes in memory/i,
+    });
+    fireEvent.click(ledgerSwitch);
+
+    const input = screen.getByPlaceholderText(/Type here to test offline fixes/i);
+    fireEvent.change(input, { target: { value: "teh " } });
+    await waitFor(() => expect(input).toHaveValue("the "));
+    fireEvent.keyDown(input, { key: "Backspace" });
+    fireEvent.change(input, { target: { value: "the" } });
+    await waitFor(() => expect(input).toHaveValue("teh "));
+
+    const promoteBtn = await screen.findByRole("button", {
+      name: "Save teh to personal dictionary",
+    });
+    fireEvent.click(promoteBtn);
+    await waitFor(() => expect(screen.getByText("Saved")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: "Dictionary" }));
+    const wordsList = await screen.findByRole("list", { name: "Personal words" });
+    expect(within(wordsList).getByText("teh")).toBeInTheDocument();
+
+    const enGbSwitch = screen.getByRole("switch", {
+      name: /British \/ Commonwealth English/i,
+    });
+    expect(enGbSwitch).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(enGbSwitch);
+    await waitFor(() => expect(enGbSwitch).toHaveAttribute("aria-checked", "false"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Add shorthand pack (70)" }));
+    // Default mock snippets already include `omw` and `brb`, so 68 new entries are added.
+    expect(await screen.findByText(/Added 68 shorthand expansions/i)).toBeInTheDocument();
+    const filterInput = screen.getByLabelText(/Filter snippets/i);
+    fireEvent.change(filterInput, { target: { value: "tmrw" } });
+    const snippetList = screen.getByRole("list", { name: "Saved snippets" });
+    expect(within(snippetList).getByText("tomorrow")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove shorthand pack" }));
+    expect(await screen.findByText(/Removed 70 shorthand expansions/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Behaviour" }));
+    const smartPunct = screen.getByRole("switch", {
+      name: /Smart punctuation spacing/i,
+    });
+    expect(smartPunct).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(smartPunct);
+    await waitFor(() => expect(smartPunct).toHaveAttribute("aria-checked", "true"));
   });
 });

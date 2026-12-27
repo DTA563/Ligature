@@ -4,12 +4,14 @@ import type { AppMode, AppRuleDto } from "../ipc/types";
 
 interface AppsScreenProps {
   apps: AppRuleDto[];
+  recentApps?: string[];
   onSetMode: (exe: string, mode: AppMode) => Promise<void>;
   onRemoveRule: (exe: string) => Promise<void>;
 }
 
 export function AppsScreen({
   apps,
+  recentApps = [],
   onSetMode,
   onRemoveRule,
 }: AppsScreenProps) {
@@ -86,6 +88,27 @@ export function AppsScreen({
             Add app rule
           </button>
         </form>
+
+        {recentApps.length > 0 && (
+          <div style={{ marginTop: "0.85rem" }}>
+            <span className="caption" style={{ display: "block", marginBottom: "0.4rem" }}>
+              Recent apps (RAM-only, executable names only)
+            </span>
+            <div className="chip-list" role="group" aria-label="Recent apps">
+              {recentApps.map((exe) => (
+                <button
+                  key={exe}
+                  type="button"
+                  className="word-chip mono"
+                  style={{ cursor: "pointer" }}
+                  onClick={() => setNewExe(exe)}
+                >
+                  {exe}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="card">

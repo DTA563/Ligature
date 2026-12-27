@@ -1,17 +1,26 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 export type PillPlacement = "below" | "above";
+export type PillSuggestionKind = "correction" | "completion" | "nextWord";
 
 interface PillProps {
   candidate: string;
+  alternatives?: string[];
   visible: boolean;
   placement?: PillPlacement;
+  kind?: PillSuggestionKind;
   announcePolite?: boolean;
   idleTimeoutMs?: number;
   listenWindowKeys?: boolean;
-  onAccept: () => void;
+  onAccept: (chosenCandidate?: string) => void;
   onDismiss: () => void;
 }
+
+const KIND_BADGE_LABEL: Record<PillSuggestionKind, string> = {
+  correction: "Fix",
+  completion: "Complete",
+  nextWord: "Next",
+};
 
 function prefersReducedMotion(): boolean {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -22,8 +31,10 @@ function prefersReducedMotion(): boolean {
 
 export function Pill({
   candidate,
+  alternatives = [],
   visible,
   placement = "below",
+  kind,
   announcePolite = false,
   idleTimeoutMs = 2000,
   listenWindowKeys = true,
@@ -74,23 +85,26 @@ export function Pill({
     [visible, clearPendingTimers],
   );
 
-  const triggerAccept = useCallback(() => {
-    if (!visible || busyRef.current) return;
-    clearPendingTimers();
-    if (prefersReducedMotion()) {
-      setAccepting(false);
-      onAcceptRef.current();
-      return;
-    }
-    busyRef.current = true;
-    setAccepting(true);
-    acceptTimerRef.current = window.setTimeout(() => {
-      acceptTimerRef.current = null;
-      busyRef.current = false;
-      setAccepting(false);
-      onAcceptRef.current();
-    }, 180);
-  }, [visible, clearPendingTimers]);
+  const triggerAccept = useCallback(
+    (override?: string) => {
+      if (!visible || busyRef.current) return;
+      clearPendingTimers();
+      if (prefersReducedMotion()) {
+        setAccepting(false);
+        onAcceptRef.current(override);
+        return;
+      }
+      busyRef.current = true;
+      setAccepting(true);
+      acceptTimerRef.current = window.setTimeout(() => {
+        acceptTimerRef.current = null;
+        busyRef.current = false;
+        setAccepting(false);
+        onAcceptRef.current(override);
+      }, 180);
+    },
+    [visible, clearPendingTimers],
+  );
 
   useEffect(() => {
     return () => {
@@ -126,6 +140,18 @@ export function Pill({
       } else if (event.key === "Escape") {
         event.preventDefault();
         triggerDismiss(false);
+      } else if (
+        event.ctrlKey &&
+        !event.altKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        (event.key === "2" || event.key === "3")
+      ) {
+        const idx = event.key === "2" ? 0 : 1;
+        if (alternatives[idx]) {
+          event.preventDefault();
+          triggerAccept(alternatives[idx]);
+        }
       }
     };
 
@@ -133,25 +159,44 @@ export function Pill({
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [visible, listenWindowKeys, triggerAccept, triggerDismiss]);
+  }, [visible, listenWindowKeys, alternatives, triggerAccept, triggerDismiss]);
 
   if (!visible) return null;
+
+  const badgeText = kind ? KIND_BADGE_LABEL[kind] : null;
+  const visibleAlts = alternatives.slice(0, 2);
 
   return (
     <div
       className={`pill ${accepting ? "is-accepting" : ""} ${exiting ? "is-exiting" : ""}`}
       data-placement={placement}
+      data-kind={kind}
       role={announcePolite ? "status" : "region"}
       aria-live={announcePolite ? "polite" : "off"}
       aria-label={`Suggestion: ${candidate}`}
     >
-      <span className="pill-word">{candidate}</span>
+      {badgeText && <span className="pill-badge">{badgeText}</span>}
+      <span key={candidate} className="pill-word pill-word-swap">
+        {candidate}
+      </span>
       <span className="pill-key">Tab</span>
+      {visibleAlts.map((alt, idx) => (
+        <button
+          key={`${alt}-${idx}`}
+          type="button"
+          className="pill-alt-chip"
+          aria-label={`Accept alternative ${alt}`}
+          onClick={() => triggerAccept(alt)}
+        >
+          <span className="pill-alt-word">{alt}</span>
+          <span className="pill-key">Ctrl+{idx + 2}</span>
+        </button>
+      ))}
       <button
         type="button"
         className="pill-action"
         aria-label={`Accept suggestion ${candidate}`}
-        onClick={triggerAccept}
+        onClick={() => triggerAccept()}
       >
         Accept
       </button>
@@ -170,8 +215,10 @@ export function Pill({
 interface StandalonePillEventDetail {
   visible?: boolean;
   candidate?: string;
+  alternatives?: string[];
   placement?: PillPlacement;
   suggestMode?: boolean;
+  kind?: PillSuggestionKind;
 }
 
 export function StandalonePillView() {
@@ -180,9 +227,11 @@ export function StandalonePillView() {
   const initialSuggestMode = params.get("suggest") !== "0";
 
   const [candidate, setCandidate] = useState(queryCandidate ?? "");
+  const [alternatives, setAlternatives] = useState<string[]>([]);
   const [visible, setVisible] = useState(Boolean(queryCandidate));
   const [placement, setPlacement] = useState<PillPlacement>("below");
   const [suggestMode, setSuggestMode] = useState(initialSuggestMode);
+  const [kind, setKind] = useState<PillSuggestionKind | undefined>(undefined);
 
   useEffect(() => {
     const onPillEvent = (event: Event) => {
@@ -192,13 +241,28 @@ export function StandalonePillView() {
         if (typeof detail.candidate === "string") {
           setCandidate(detail.candidate);
         }
+        setAlternatives(
+          Array.isArray(detail.alternatives)
+            ? detail.alternatives.filter((a): a is string => typeof a === "string").slice(0, 2)
+            : [],
+        );
         setPlacement(detail.placement === "above" ? "above" : "below");
         if (typeof detail.suggestMode === "boolean") {
           setSuggestMode(detail.suggestMode);
         }
+        if (
+          detail.kind === "correction" ||
+          detail.kind === "completion" ||
+          detail.kind === "nextWord"
+        ) {
+          setKind(detail.kind);
+        } else {
+          setKind(undefined);
+        }
         setVisible(true);
       } else {
         setVisible(false);
+        setAlternatives([]);
       }
     };
 
@@ -216,9 +280,12 @@ export function StandalonePillView() {
     <div className="pill-standalone-wrap">
       <Pill
         candidate={candidate}
+        alternatives={alternatives}
         visible={visible}
         placement={placement}
+        kind={kind}
         announcePolite={suggestMode}
+        idleTimeoutMs={3500}
         onAccept={() => setVisible(false)}
         onDismiss={() => setVisible(false)}
       />

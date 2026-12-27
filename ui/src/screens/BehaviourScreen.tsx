@@ -65,6 +65,16 @@ export function BehaviourScreen({
         />
 
         <ToggleSwitch
+          id="beh-word-suggestions"
+          label="Live word suggestions"
+          description="Offer offline word completions and next-word predictions in the Pill (press Tab to accept)."
+          checked={options.wordSuggestions}
+          onChange={(wordSuggestions) => {
+            void onUpdateOptions({ ...options, wordSuggestions });
+          }}
+        />
+
+        <ToggleSwitch
           id="beh-capslock"
           label="CapsLock-accident fix"
           description="Fixes words like tODAY → Today when Shift and CapsLock collide."
@@ -91,6 +101,36 @@ export function BehaviourScreen({
           checked={options.doubleSpacePeriod}
           onChange={(doubleSpacePeriod) => {
             void onUpdateOptions({ ...options, doubleSpacePeriod });
+          }}
+        />
+
+        <ToggleSwitch
+          id="beh-smart-punctuation"
+          label="Smart punctuation spacing"
+          description="Removes accidental spaces before commas, periods, and question/exclamation marks (hello , → hello,)."
+          checked={options.smartPunctuation}
+          onChange={(smartPunctuation) => {
+            void onUpdateOptions({ ...options, smartPunctuation });
+          }}
+        />
+
+        <ToggleSwitch
+          id="beh-double-word"
+          label="Fix accidental repeated words"
+          description="Collapses accidental repeats like 'the the ' → 'the ' and 'and and ' → 'and '."
+          checked={options.doubleWordFix}
+          onChange={(doubleWordFix) => {
+            void onUpdateOptions({ ...options, doubleWordFix });
+          }}
+        />
+
+        <ToggleSwitch
+          id="beh-typographic"
+          label="Typographic symbols (-- → —, -> → →, ... → …)"
+          description="Turns exact prose tokens --, ->, <-, <->, =>, and ... into crisp Unicode symbols."
+          checked={options.typographicSymbols}
+          onChange={(typographicSymbols) => {
+            void onUpdateOptions({ ...options, typographicSymbols });
           }}
         />
       </div>

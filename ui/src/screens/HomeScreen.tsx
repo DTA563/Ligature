@@ -2,15 +2,23 @@ import { useState } from "react";
 import { TestFieldBox } from "../components/TestFieldBox";
 import { ToggleSwitch } from "../components/Controls";
 import { TrayFlyout } from "../components/TrayFlyout";
-import type { EngineOptionsDto, LedgerEntryDto, StatusDto } from "../ipc/types";
+import { useCountUp } from "../motion";
+import type {
+  EngineOptionsDto,
+  LedgerEntryDto,
+  StatusDto,
+  UserWordDto,
+} from "../ipc/types";
 
 interface HomeScreenProps {
   status: StatusDto;
   options: EngineOptionsDto;
   ledger: LedgerEntryDto[];
+  words: UserWordDto[];
   onToggleEnabled: (enabled: boolean) => Promise<void>;
   onToggleLedger: (enabled: boolean) => Promise<void>;
   onUndoLedgerEntry: (id: number) => Promise<void>;
+  onPromoteKeptWord: (word: string) => Promise<void>;
   onDisableCurrentApp: (exe: string) => Promise<void>;
   onRefreshState: () => Promise<void>;
   onAfterBufferChange: (bufferedChars: number) => void;
@@ -28,9 +36,11 @@ export function HomeScreen({
   status,
   options,
   ledger,
+  words,
   onToggleEnabled,
   onToggleLedger,
   onUndoLedgerEntry,
+  onPromoteKeptWord,
   onDisableCurrentApp,
   onRefreshState,
   onAfterBufferChange,
@@ -39,6 +49,10 @@ export function HomeScreen({
 
   const pauseNotice = formatPauseMessage(status.pauseReason);
   const latestFix = ledger.find((entry) => entry.kind === "fixed") ?? null;
+  const savedWords = new Set(words.map((w) => w.word.toLowerCase()));
+  const fixesCount = useCountUp(status.fixesApplied);
+  const charsSavedCount = useCountUp(status.charsSaved);
+  const dictWordsCount = useCountUp(status.dictionaryWords);
 
   return (
     <section aria-labelledby="home-heading">
@@ -60,6 +74,25 @@ export function HomeScreen({
           {status.currentApp && <span className="mono caption">{status.currentApp}</span>}
         </div>
       )}
+
+      <div className="impact-strip" aria-label="Session impact">
+        <div className="impact-tile">
+          <span className="impact-value tabular-nums">{fixesCount.toLocaleString()}</span>
+          <span className="caption">Fixes applied</span>
+        </div>
+        <div className="impact-tile">
+          <span className="impact-value tabular-nums">{charsSavedCount.toLocaleString()}</span>
+          <span className="caption">Keystrokes saved</span>
+        </div>
+        <div className="impact-tile">
+          <span className="impact-value tabular-nums">{dictWordsCount.toLocaleString()}</span>
+          <span className="caption">Offline words</span>
+        </div>
+        <div className="impact-tile">
+          <span className="impact-value tabular-nums">0 B</span>
+          <span className="caption">Written to disk</span>
+        </div>
+      </div>
 
       <div className="card">
         <ToggleSwitch
@@ -171,7 +204,7 @@ export function HomeScreen({
                       <span>{entry.timestampLabel}</span>
                     </div>
                   </div>
-                  {entry.kind === "fixed" && (
+                  {entry.kind === "fixed" ? (
                     <button
                       type="button"
                       className="btn btn-sm"
@@ -180,6 +213,19 @@ export function HomeScreen({
                       }}
                     >
                       Undo
+                    </button>
+                  ) : savedWords.has(entry.original.toLowerCase()) ? (
+                    <span className="tag">Saved</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      aria-label={`Save ${entry.original} to personal dictionary`}
+                      onClick={() => {
+                        void onPromoteKeptWord(entry.original);
+                      }}
+                    >
+                      Keep forever
                     </button>
                   )}
                 </li>

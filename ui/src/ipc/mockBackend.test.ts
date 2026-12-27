@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import { SHORTHAND_PACK } from "../data/shorthandPack";
 import { mockBackend } from "./mockBackend";
 
 describe("mockBackend offline typing & state", () => {
@@ -122,5 +123,74 @@ describe("mockBackend offline typing & state", () => {
     const nullContext = mockBackend.setSimulatedContext({ currentApp: null });
     expect(nullContext.currentApp).toBeNull();
     expect(nullContext.networkActivity).toBe(false);
+  });
+
+  it("handles double-word collapse, typographic shortcuts, and settings import round-trip", () => {
+    const dbl = mockBackend.evalTestField({
+      previousText: "the the",
+      nextText: "the the ",
+    });
+    expect(dbl.text).toBe("the ");
+
+    const dash = mockBackend.evalTestField({
+      previousText: "a --",
+      nextText: "a -- ",
+    });
+    expect(dash.text).toBe("a — ");
+
+    const arrow = mockBackend.evalTestField({
+      previousText: "a ->",
+      nextText: "a -> ",
+    });
+    expect(arrow.text).toBe("a → ");
+
+    const statusBefore = mockBackend.getStatus();
+    expect(statusBefore.fixesApplied).toBeGreaterThanOrEqual(3);
+
+    mockBackend.addWord("Lagosian");
+    mockBackend.upsertSnippet({ trigger: "/naira", body: "₦", allowVars: false });
+    const exportedJson = JSON.stringify(mockBackend.exportSettingsJson());
+
+    mockBackend.wipeEverything();
+    expect(mockBackend.listWords()).toEqual([]);
+    expect(mockBackend.getStatus().fixesApplied).toBe(0);
+
+    mockBackend.importSettingsJson(exportedJson);
+    expect(mockBackend.listWords().some((w) => w.word === "Lagosian")).toBe(true);
+    expect(mockBackend.listSnippets().some((s) => s.trigger === "/naira")).toBe(true);
+  });
+
+  it("handles en-GB, split words, contextual fixes, ellipsis, smart punctuation, rich vars, and 70-entry shorthand pack", () => {
+    expect(SHORTHAND_PACK).toHaveLength(70);
+    expect(new Set(SHORTHAND_PACK.map((s) => s.trigger)).size).toBe(70);
+
+    expect(mockBackend.evalTestField({ previousText: "", nextText: "alot " }).text).toBe("a lot ");
+    expect(
+      mockBackend.evalTestField({ previousText: "better ", nextText: "better then " }).text,
+    ).toBe("better than ");
+    expect(
+      mockBackend.evalTestField({ previousText: "wait..", nextText: "wait..." }).text,
+    ).toBe("wait…");
+
+    // Smart punctuation off by default, works when enabled.
+    expect(
+      mockBackend.evalTestField({ previousText: "Hello ", nextText: "Hello ," }).text,
+    ).toBe("Hello ,");
+    mockBackend.setEngineOptions({
+      ...mockBackend.getOptions(),
+      smartPunctuation: true,
+    });
+    expect(
+      mockBackend.evalTestField({ previousText: "Hello ", nextText: "Hello ," }).text,
+    ).toBe("Hello,");
+
+    // Rich snippet vars expand to live year & weekday.
+    mockBackend.upsertSnippet({
+      trigger: "/stamp",
+      body: "{isodate} {day} {year}",
+      allowVars: true,
+    });
+    const stamp = mockBackend.evalTestField({ previousText: "/stamp", nextText: "/stamp " }).text;
+    expect(stamp).toMatch(/^\d{4}-\d{2}-\d{2} (Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday) \d{4} $/);
   });
 });

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState, type ChangeEvent } from "react";
 import { GlassModal, ToggleSwitch } from "../components/Controls";
 import type { SettingsExportDto, StatusDto } from "../ipc/types";
 
@@ -6,6 +6,7 @@ interface PrivacyScreenProps {
   status: StatusDto;
   onToggleLedger: (enabled: boolean) => Promise<void>;
   onExportSettings: () => Promise<SettingsExportDto>;
+  onImportSettings: (json: string) => Promise<void>;
   onWipeEverything: () => Promise<void>;
 }
 
@@ -13,12 +14,31 @@ export function PrivacyScreen({
   status,
   onToggleLedger,
   onExportSettings,
+  onImportSettings,
   onWipeEverything,
 }: PrivacyScreenProps) {
   const [exportJson, setExportJson] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
   const [confirmWipeOpen, setConfirmWipeOpen] = useState(false);
   const [wipedNotice, setWipedNotice] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleImportFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setImportNotice(null);
+    setImportError(null);
+    try {
+      const text = await file.text();
+      await onImportSettings(text);
+      setImportNotice(`Imported settings from ${file.name}.`);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const handleExport = async () => {
     try {
@@ -92,7 +112,7 @@ export function PrivacyScreen({
       </div>
 
       <div className="card">
-        <h2 className="card-title">Export settings JSON</h2>
+        <h2 className="card-title">Backup &amp; restore settings JSON</h2>
         <p className="caption" style={{ marginBottom: "0.75rem" }}>
           Contains only preferences, app rules, personal words, snippets, and never-correct
           rules — zero keystrokes or window titles.
@@ -108,6 +128,23 @@ export function PrivacyScreen({
           >
             Preview settings JSON
           </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => fileInputRef.current?.click()}
+          >
+            Import settings
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="application/json,.json"
+            style={{ display: "none" }}
+            aria-label="Import settings JSON file"
+            onChange={(e) => {
+              void handleImportFile(e);
+            }}
+          />
           {exportJson && (
             <button
               type="button"
@@ -120,6 +157,17 @@ export function PrivacyScreen({
             </button>
           )}
         </div>
+
+        {importNotice && (
+          <p className="caption" role="status" style={{ marginTop: "0.65rem" }}>
+            {importNotice}
+          </p>
+        )}
+        {importError && (
+          <div className="notice-banner" role="alert" style={{ marginTop: "0.65rem" }}>
+            <span>{importError}</span>
+          </div>
+        )}
 
         {exportJson && (
           <pre className="export-pre" data-testid="export-json-preview">

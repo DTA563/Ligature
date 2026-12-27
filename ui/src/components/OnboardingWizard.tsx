@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { EngineOptionsDto, StartupStateDto, Strength } from "../ipc/types";
 import { SegmentedControl, ToggleSwitch } from "./Controls";
+import { InkRibbon } from "./InkRibbon";
 import { TestFieldBox } from "./TestFieldBox";
 
 interface OnboardingWizardProps {
@@ -31,6 +32,9 @@ export function OnboardingWizard({
 
         {step === "consent" ? (
           <section key="consent" className="card onboarding-step" aria-labelledby="onboarding-title">
+            <div style={{ marginBottom: "0.5rem", color: "var(--indigo)" }}>
+              <InkRibbon width={52} height={28} />
+            </div>
             <h1 id="onboarding-title" className="heading">
               I fix small typing mistakes in any app. Here&apos;s exactly what I do — and don&apos;t.
             </h1>

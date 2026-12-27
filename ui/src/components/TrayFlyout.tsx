@@ -1,3 +1,4 @@
+import { useCountUp } from "../motion";
 import type { LedgerEntryDto, StatusDto } from "../ipc/types";
 
 interface TrayFlyoutProps {
@@ -31,6 +32,8 @@ export function TrayFlyout({
       : status.mode === "autocorrect"
         ? "Autocorrect active"
         : "Suggest-only active";
+  const fixesCount = useCountUp(status.fixesApplied);
+  const charsSavedCount = useCountUp(status.charsSaved);
 
   return (
     <aside className="tray-flyout" aria-label="Ligature tray flyout">
@@ -50,11 +53,19 @@ export function TrayFlyout({
         <span className="mono caption">{status.currentApp ?? "none"}</span>
       </div>
 
-      <p className="caption" style={{ marginBottom: "0.85rem" }}>
+      <p className="caption" style={{ marginBottom: "0.55rem" }}>
         {isPaused
           ? "Typing is untouched right now. Nothing is saved or sent."
           : `Quietly watching boundaries${status.currentApp ? ` in ${status.currentApp}` : ""}. 0 characters stored.`}
       </p>
+
+      <div className="flyout-metrics caption tabular-nums" style={{ marginBottom: "0.75rem" }}>
+        <span>{fixesCount.toLocaleString()} fixes</span>
+        <span aria-hidden="true">&middot;</span>
+        <span>{charsSavedCount.toLocaleString()} chars saved</span>
+        <span aria-hidden="true">&middot;</span>
+        <span>0 B logged</span>
+      </div>
 
       <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
         <button type="button" className="btn btn-sm" onClick={onToggleEnabled}>

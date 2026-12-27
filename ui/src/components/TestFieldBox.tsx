@@ -100,22 +100,27 @@ export function TestFieldBox({
     }
   };
 
-  const acceptPill = async () => {
+  const acceptPill = async (chosenCandidate?: string) => {
     const activeSuggestion = suggestionRef.current;
     if (!activeSuggestion) return;
+    const payload = chosenCandidate
+      ? { ...activeSuggestion, candidate: chosenCandidate }
+      : activeSuggestion;
     try {
       const accepted = await ipcClient.acceptTestFieldSuggestion(
         textRef.current,
-        activeSuggestion,
+        payload,
       );
-      const appliedFix = {
-        original: activeSuggestion.original,
-        replacement: activeSuggestion.candidate,
-        appId: "ligature-sandbox",
-        startOffset: activeSuggestion.startOffset,
-        endOffset:
-          activeSuggestion.startOffset + activeSuggestion.candidate.length,
-      };
+      const appliedFix = payload.original
+        ? {
+            original: payload.original,
+            replacement: payload.candidate,
+            appId: "ligature-sandbox",
+            startOffset: payload.startOffset,
+            endOffset:
+              payload.startOffset + payload.candidate.length,
+          }
+        : null;
       textRef.current = accepted.text;
       lastFixRef.current = appliedFix;
       suggestionRef.current = null;
@@ -144,6 +149,19 @@ export function TestFieldBox({
       } else if (event.key === "Escape") {
         event.preventDefault();
         setSuggestion(null);
+      } else if (
+        event.ctrlKey &&
+        !event.altKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        (event.key === "2" || event.key === "3")
+      ) {
+        const idx = event.key === "2" ? 0 : 1;
+        const alt = suggestionRef.current.alternatives?.[idx];
+        if (alt) {
+          event.preventDefault();
+          void acceptPill(alt);
+        }
       }
     }
   };
@@ -188,11 +206,12 @@ export function TestFieldBox({
       )}
 
       <label htmlFor="test-field-input" className="caption" style={{ display: "block", marginBottom: "0.6rem" }}>
-        Try typing <span className="mono">teh </span>,{" "}
-        <span className="mono">dont </span>,{" "}
-        <span className="mono">abeg </span>,{" "}
-        <span className="mono">omw </span>, or{" "}
-        <span className="mono">o. </span>. Press{" "}
+        Try typing <span className="mono">honestly </span>,{" "}
+        <span className="mono">don;t </span>,{" "}
+        <span className="mono">teh </span>,{" "}
+        <span className="mono">abeg </span>, or{" "}
+        <span className="mono">disapp</span> +{" "}
+        <span className="mono">Tab</span>. Press{" "}
         <span className="mono">Backspace</span> right after a fix to undo and teach Ligature.
       </label>
 
@@ -223,11 +242,14 @@ export function TestFieldBox({
         {suggestion && (
           <Pill
             candidate={suggestion.candidate}
+            alternatives={suggestion.alternatives}
             visible={Boolean(suggestion)}
+            kind={suggestion.kind}
             announcePolite={activeSuggestMode}
+            idleTimeoutMs={3500}
             listenWindowKeys={false}
-            onAccept={() => {
-              void acceptPill();
+            onAccept={(chosen) => {
+              void acceptPill(chosen);
             }}
             onDismiss={() => setSuggestion(null)}
           />
