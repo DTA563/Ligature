@@ -1,0 +1,46 @@
+# Ligature — Full Factual Reference
+
+> Ligature is an open-source (MIT OR Apache-2.0), 100% offline, standard-user (`asInvoker`) system-wide typing assistant for Windows 10 (22H2+) and Windows 11. Built in Rust (`ke-core`, `ke-input`, `ke-store`, `ke-app`) and Tauri 2 + React 19.
+
+## Key Facts
+- **License:** Dual-licensed `MIT OR Apache-2.0`.
+- **Cost:** Free, no account, no subscription, no ads.
+- **Operating Systems:** Windows 10 (22H2+) and Windows 11 (x64, WebView2 Evergreen).
+- **Privileges:** Strictly standard user (`level="asInvoker"`, `uiAccess="false"`). Never requests administrator elevation.
+- **Network Activity (v1):** Zero network requests. WebView2 CSP sets `connect-src 'none'`. `cargo deny check` and CI ban `reqwest`, `hyper`, `ureq`, `surf`, `isahc`, `curl`, `tonic`, `tungstenite`, `octocrab`, and Tauri `http`/`updater`/`shell` plugins.
+- **Keystroke Persistence:** Zero. Typed characters live only in a RAM-only `WordBuffer` capped at 32 characters (`MAX_BUFFER_CHARS = 32`) that is volatile-zeroised on every word boundary, shortcut, navigation key, focus loss, 5-second idle timeout, and drop. Never calls `GetWindowTextW`.
+- **Local SQLite (`%LOCALAPPDATA%\Ligature\data.db`):** Stores only explicit settings, per-app rules, personal dictionary words, snippets, and "never correct" overrides. Supports full JSON export and capped (256 KiB, 500 entries/list) JSON import.
+- **Optional RAM-only Ledger:** Off by default, capped at 50 word-level entries, cleared and zeroised immediately when disabled or closed.
+- **Global Pause Hotkey:** `Ctrl+Alt+P` (registered directly via `RegisterHotKey`).
+- **Silent Windows Auto-Startup:** Optional MSIX `windows.startupTask` (packaged) or per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (unpackaged) launching quietly to the system tray.
+
+## Capabilities
+- **Typo Correction (Compact Tiered SymSpell):** 65,000-word English frequency dictionary (`data/en.txt`, derived from Wolf Garbe's MIT SymSpell Google Books Ngram + SCOWL list) plus 246 `en-GB`, 186 `en-NG`, and 91 `pcm` words (65,523 total) and 20,000 offline bigrams (`data/bigrams.txt`). Total dictionary + bigram RAM stays `< 15 MB` and lookup latency `< 5 ms`.
+- **Productive Inflection Guard:** Protects derived English forms (`honestly`, `complaints`, `areas`, `improved`, `currently`, `spellings`, `disappointing`, etc.) so valid words are not truncated back to roots, while still catching doubled-consonant and drop-`e` misspellings (`occured` → `occurred`, `makeing` → `making`) and `-ier` collisions (`thier` → `their`).
+- **QWERTY Proximity & Context Scoring:** Weights adjacent-key slips (`tryong` → `trying`, `just ine` → `just one`), repeated-letter bounces (`spelllings` → `spellings`), missing doubles (`disapointing` → `disappointing`), and bigram context.
+- **Capitalisation & Punctuation:** Sentence-start capitalisation (including after `Enter` and after autocorrected sentence-ending words), standalone `i` → `I` before every boundary (including `i.` → `I.`), lowercase `i'm`/`i've`/`i'll`/`i'd`, 40+ unambiguous contractions, semicolon-for-apostrophe contraction repair (`don;t` → `don't`, `it;s` → `it's`, `i;m` → `I'm`, `let;s` → `let's`), context-aware `lets` (`so lets go` → `so let's go`, `he lets me` untouched), and canonical proper-noun capitalisation (days, unambiguous months, languages, Nigerian/major locations) while leaving ambiguous words (`may`, `march`, `august`, `windows`) alone.
+- **Accidental Double-Word Collapse, Split Words, Contextual Fixes & Typographic Symbols:** Collapses common repeated function words (`the the ` → `the `, `and and ` → `and `) with full Backspace undo; splits unambiguous run-ons (`alot` → `a lot`, `atleast` → `at least`, `incase` → `in case`, `thankyou` → `thank you`); fixes high-precision contextual slips (`better then` → `better than`, `should of` → `should have`, `away form` → `away from`) while guarding comma clauses and valid phrases (`better, then`, `a different form`); supports opt-in smart punctuation spacing (`hello ,` → `hello,`); and converts exact prose tokens `--` → `—`, `->` → `→`, `<-` → `←`, `<->` → `↔`, `=>` → `⇒`, and `...` → `…` (never touching flags like `--help`).
+- **Multi-Candidate Floating Pill:** Non-focusable, click-through Paper & Ink Pill showing up to 3 suggestions with `Fix` / `Complete` / `Next` badges. Unmodified `Tab` accepts the primary suggestion, `Ctrl+2`/`Ctrl+3` accepts alternatives (swallowed single-shot in `WH_KEYBOARD_LL` only while armed and alternatives exist), and `Esc` dismisses.
+- **Nigerian English, Pidgin & Diacritics:** Bundles `en-NG` and `pcm` packs plus an optional single-character Yoruba/Igbo dot-below diacritics helper (`o.` → `ọ`, `e.` → `ẹ`, `s.` → `ṣ`, `u.` → `ụ`, `n.` → `ṅ`; never alters `i.`).
+- **Plain-Text Snippets & Shorthand Pack:** User-defined triggers (size-capped at 1024 chars, case-preserving for lowercase triggers) with optional `{date}`, `{isodate}`, `{time}`, `{day}`, `{year}`, and `{clipboard}` (never expanded in password fields, backed by real local clock), plus 1-click starter snippets (`/date`, `/isodate`, `/time`, `/day`, `/year`, `/naira`, `/gbp`, `/eur`, `/omw`, `/ty`, `/lmk`) and an opt-in 70-entry shorthand expansion pack.
+
+## Automatic Safety Pauses (Hard Blocks)
+Ligature automatically turns **Off** (non-overridable for security contexts) in:
+- Password fields (`UIA_IsPassword`, `ES_PASSWORD`, `EM_GETPASSWORDCHAR`)
+- Elevated / administrator windows (UIPI integrity check)
+- Active CJK / multi-step IME composition
+- Fullscreen games and presentation mode (`SHQueryUserNotificationState`)
+- Built-in deny-lists: terminals (`windowsterminal.exe`, `cmd.exe`, `powershell.exe`, `pwsh.exe`, `wsl.exe`, etc.), IDEs/code editors (`code.exe`, `devenv.exe`, JetBrains IDEs, etc.), password managers (`1password.exe`, `bitwarden.exe`, `keepassxc.exe`, etc.), and remote desktop/VM tools (`mstsc.exe`, `vmware.exe`, `parsec.exe`, etc.).
+- Unknown UI controls fail closed to `SuggestOnly`.
+
+## How to Verify Independently
+1. Disconnect internet and watch `ke-app.exe` in Windows **Resource Monitor → Network** (`0` connections).
+2. Inspect `crates/ke-app/tauri.conf.json` (`connect-src 'none'`) and `crates/ke-app/app.manifest` (`level="asInvoker"`, `uiAccess="false"`).
+3. Run `cargo tree --workspace -e normal`, `cargo deny check`, `cargo test -p ke-app --test privacy_audit`, `cargo run -p typesim`, and `cargo run -p compat-harness -- --self-test`.
+4. Verify downloaded GitHub Release binaries with `SHA256SUMS.txt`, CycloneDX 1.5 SBOM (`ligature-sbom.cdx.json`), and GitHub build provenance attestations. (Free code signing via SignPath Foundation is planned for standalone GitHub downloads; Microsoft Store MSIX packages are signed by Microsoft.)
+
+## Channels
+- Microsoft Store: https://apps.microsoft.com/detail/9P03099J79QC
+- GitHub Releases: https://github.com/DTA563/Ligature/releases
+- Landing Page: https://dta563.github.io/Ligature/
+- Source: https://github.com/DTA563/Ligature

@@ -1,6 +1,41 @@
 # Ligature
 
-**Ligature** is an open-source, **100% offline**, standard-user typing assistant for **Windows 10 (22H2+) and Windows 11**. It fixes everyday typos, capitalises sentences, expands plain-text snippets, preserves Nigerian English (`en-NG`) and Nigerian Pidgin (`pcm`) vocabulary, and optionally assists with Yoruba/Igbo diacritics and next-word suggestions—without ever saving or transmitting what you type.
+**Offline autocorrect, smart capitalisation, multi-candidate word suggestions, and plain-text snippets for Windows 10 (22H2+) and Windows 11** — **100% offline**, open source (`MIT OR Apache-2.0`), and strictly standard user (`asInvoker`).
+
+[![Microsoft Store](https://img.shields.io/badge/Microsoft_Store-9P03099J79QC-2F3A8F)](https://apps.microsoft.com/detail/9P03099J79QC)
+[![Release](https://img.shields.io/github/v/release/DTA563/Ligature?include_prereleases&label=release)](https://github.com/DTA563/Ligature/releases)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-1F5E43)](LICENSE)
+[![CI](https://github.com/DTA563/Ligature/actions/workflows/ci.yml/badge.svg)](https://github.com/DTA563/Ligature/actions/workflows/ci.yml)
+
+**Live preview & docs:** [dta563.github.io/Ligature](https://dta563.github.io/Ligature/) · **AI/Agent index:** [`llms.txt`](llms.txt) · [`llms-full.txt`](llms-full.txt)
+
+---
+
+## What Ligature Does
+
+- **Non-destructive offline autocorrect:** 65,000-word English frequency dictionary (`data/en.txt`) + 20,000 offline bigrams (`data/bigrams.txt`), productive English inflection protection (`honestly`, `complaints`, `areas`, `improved` stay intact), and QWERTY proximity + repeat/double scoring (`tryong` → `trying`, `spelllings` → `spellings`, `disapointing` → `disappointing`, `just ine` → `just one`).
+- **Reliable capitalisation, split words & punctuation:** Capitalises sentence starts (including after `Enter` and autocorrected endings), any singular `i` (including `i.`), lowercase `i'm`/`i've`/`i'll`/`i'd`, 40+ unambiguous contractions, semicolon-for-apostrophe typos (`don;t` → `don't`, `it;s` → `it's`, `i;m` → `I'm`), context-aware `lets`, unambiguous run-on splits (`alot`, `atleast`, `incase`, `thankyou`), space-guarded contextual slips (`better then`, `should of`, `away form`), opt-in smart punctuation spacing (`hello ,` → `hello,`), and canonical proper nouns.
+- **Double-word collapse & typographic symbols:** Collapses accidental repeats (`the the ` → `the `, `and and ` → `and `) with Backspace undo, and converts exact tokens (`--` → `—`, `->` → `→`, `<-` → `←`, `<->` → `↔`, `=>` → `⇒`, `...` → `…`) without touching CLI flags like `--help`.
+- **Multi-candidate floating Pill:** Shows up to 3 suggestions with `Fix` / `Complete` / `Next` badges in a non-focusable, click-through Paper & Ink Pill (`Tab` accepts primary, `Ctrl+2`/`Ctrl+3` picks alternatives, `Esc` dismisses).
+- **UK/Commonwealth, Nigerian English, Pidgin & diacritics:** First-class `en-GB` (246 entries), `en-NG` (186 entries), and `pcm` (91 entries) packs (65,523 words total) plus optional single-character Yoruba/Igbo dot-below diacritics (`o.` → `ọ`, `s.` → `ṣ`, `e.` → `ẹ`, `u.` → `ụ`, `n.` → `ṅ`; never alters `i.`).
+- **Snippets, shorthand pack, backup/restore & quiet Windows startup:** Plain-text snippets with real local clock placeholders (`{date}`, `{isodate}`, `{time}`, `{day}`, `{year}`, `{clipboard}`), starter pack (`/date`, `/isodate`, `/time`, `/day`, `/year`, `/naira`, `/gbp`, `/eur`, `/omw`, `/ty`, `/lmk`), opt-in 70-entry shorthand pack with search filter, Ledger `Keep forever` promotion, Recent Apps quick-picker, session impact counters, capped JSON settings import/export, and silent tray startup.
+
+## How Ligature Compares
+
+| Capability | Ligature | Cloud grammar assistants | Windows built-in spellcheck | Text expanders |
+|---|---|---|---|---|
+| 100% offline | Yes | No / limited | Yes | Usually |
+| Zero keystroke storage / telemetry | Yes (auditable) | No | Varies | Varies |
+| Standard user (`asInvoker`, no DLL injection) | Yes | Varies | Built in | Varies |
+| Auto-pauses in passwords, terminals & IDEs | Yes | Partial / manual | App-dependent | Manual rules |
+| Nigerian English, Pidgin & diacritics | Built in | Rare / misflagged | Not bundled | Manual only |
+| Open source & free | Yes (MIT / Apache-2.0) | Typically paid | Closed source | Mixed |
+
+## Quick FAQ
+
+- **Does Ligature log or upload what I type?** No — typed characters stay in a volatile-zeroised 32-char RAM buffer with zero disk writes and zero network requests in v1.
+- **How do I pause it or undo a fix?** Press `Ctrl+Alt+P` to pause/resume globally, or press `Backspace` immediately after a fix to restore your original word and teach Ligature not to re-correct it in that app.
+- **Where is it safe to install from?** [Microsoft Store (`9P03099J79QC`)](https://apps.microsoft.com/detail/9P03099J79QC) or [GitHub Releases](https://github.com/DTA563/Ligature/releases).
 
 ---
 
@@ -27,15 +62,15 @@ You can verify Ligature's privacy guarantees directly in the code and on your ma
    cargo deny check
    cargo test -p ke-app --test privacy_audit
    ```
-5. **Small, auditable input boundary:** All OS keyboard hook, injection, queue, policy, caret clamping, and UI Automation code lives in [`crates/ke-input/src`](crates/ke-input/src) — **3,453 lines across 12 Rust files** (including unit tests and comments), with the Win32 `WH_KEYBOARD_LL` callback file [`crates/ke-input/src/windows/hook.rs`](crates/ke-input/src/windows/hook.rs) at **203 lines**.
+5. **Small, auditable input boundary:** All OS keyboard hook, injection, queue, policy, caret clamping, and UI Automation code lives in [`crates/ke-input/src`](crates/ke-input/src) — **3,904 lines across 12 Rust files** (including unit tests and comments), with the Win32 `WH_KEYBOARD_LL` callback file [`crates/ke-input/src/windows/hook.rs`](crates/ke-input/src/windows/hook.rs) at **315 lines**.
 
 ---
 
 ## Downloads
 
-Official Windows installers and binaries are distributed exclusively through [**GitHub Releases**](https://github.com/DTA563/Ligature/releases) (and planned Microsoft Store / `winget` channels once certified), accompanied by `SHA256SUMS.txt`, a CycloneDX 1.5 SBOM (`ligature-sbom.cdx.json`), and GitHub build provenance attestations. Ligature binaries are compiled without UPX or binary packers; see [`PRIVACY.md`](PRIVACY.md) and [`docs/RELEASING.md`](docs/RELEASING.md) for verification steps.
+Official Windows installers and binaries are distributed exclusively through [**GitHub Releases**](https://github.com/DTA563/Ligature/releases) and the [**Microsoft Store**](https://apps.microsoft.com/detail/9P03099J79QC) (plus planned `winget` channel once signed), accompanied by `SHA256SUMS.txt`, a CycloneDX 1.5 SBOM (`ligature-sbom.cdx.json`), and GitHub build provenance attestations. Ligature binaries are compiled without UPX or binary packers; see [`PRIVACY.md`](PRIVACY.md) and [`docs/RELEASING.md`](docs/RELEASING.md) for verification steps.
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+Free code signing via [SignPath.io](https://signpath.io/) / [SignPath Foundation](https://signpath.org/) is planned for standalone GitHub downloads; Microsoft Store MSIX packages are signed by Microsoft.
 
 ---
 

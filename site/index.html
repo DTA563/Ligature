@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'self'" />
+    <title>Ligature — 100% Offline Autocorrect &amp; Smart Typing for Windows 10/11</title>
+    <meta name="description" content="Open-source, 100% offline, standard-user typing assistant for Windows 10 (22H2+) and Windows 11. Fixes real typos, capitalises sentences, supports Nigerian English, Pidgin &amp; Yoruba/Igbo diacritics, and never saves or sends what you type." />
+    <link rel="canonical" href="https://dta563.github.io/Ligature/" />
+    <link rel="icon" type="image/png" href="favicon.png" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Ligature — 100% Offline Typing Assistant for Windows 10/11" />
+    <meta property="og:description" content="Fast, open-source autocorrect, word suggestions, snippets, and Nigerian English / Pidgin support. Zero keystroke storage. Zero network requests." />
+    <meta property="og:url" content="https://dta563.github.io/Ligature/" />
+    <meta property="og:image" content="https://dta563.github.io/Ligature/og-card.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Ligature — 100% offline autocorrect and smart typing assistant for Windows 10 and 11" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Ligature — 100% Offline Typing Assistant for Windows 10/11" />
+    <meta name="twitter:description" content="Zero telemetry. Zero keystroke logging. Open-source MIT / Apache-2.0 autocorrect and smart typing for Windows." />
+    <meta name="twitter:image" content="https://dta563.github.io/Ligature/og-card.png" />
+    <link rel="stylesheet" href="styles.css" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Ligature",
+        "description": "Open-source, 100% offline, standard-user system-wide typing assistant for Windows 10 (22H2+) and Windows 11 with typo correction, smart capitalisation, multi-candidate word suggestions, snippets, Nigerian English and Pidgin packs, and Yoruba/Igbo diacritics.",
+        "operatingSystem": "Windows 10, Windows 11",
+        "applicationCategory": "UtilitiesApplication",
+        "softwareVersion": "0.1.1",
+        "url": "https://dta563.github.io/Ligature/",
+        "downloadUrl": "https://github.com/DTA563/Ligature/releases",
+        "installUrl": "https://apps.microsoft.com/detail/9P03099J79QC",
+        "license": "https://github.com/DTA563/Ligature/blob/main/LICENSE",
+        "sameAs": [
+          "https://github.com/DTA563/Ligature",
+          "https://apps.microsoft.com/detail/9P03099J79QC"
+        ],
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "featureList": [
+          "100% offline typo correction (65,523 words across en, en-GB, en-NG, pcm + 20,000 bigrams)",
+          "Productive English inflection guard and QWERTY proximity scoring",
+          "Unambiguous split-word fixes (alot, atleast, incase, thankyou) and contextual real-word slips (better then, should of, away form)",
+          "Multi-candidate floating Pill with Tab, Ctrl+2, Ctrl+3, and Esc controls",
+          "Sentence and standalone 'i' capitalisation, semicolon-for-apostrophe contraction repair, and opt-in smart punctuation spacing",
+          "Accidental double-word collapse and typographic symbol shortcuts (--, ->, <-, <->, =>, ...)",
+          "British / Commonwealth English (en-GB), Nigerian English (en-NG), Nigerian Pidgin (pcm), and Yoruba/Igbo dot-below diacritics",
+          "Plain-text snippets with {date}, {isodate}, {time}, {day}, {year}, and {clipboard} (blocked in password fields) plus an opt-in 70-entry shorthand pack",
+          "One-click promotion of Ledger Kept words to the Personal Dictionary",
+          "Automatic hard pauses in password fields, terminals, IDEs, elevated windows, IMEs, and fullscreen games",
+          "Zero keystroke persistence and zero network activity (connect-src 'none', asInvoker)"
+        ]
+      }
+    </script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "What is the best offline autocorrect app for Windows 11?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Ligature is a free, open-source (MIT OR Apache-2.0) system-wide typing assistant built specifically for Windows 10 (22H2+) and Windows 11 that works 100% offline. It combines a 65,000-word English frequency dictionary, 20,000 bigrams, QWERTY proximity scoring, and a multi-candidate suggestion Pill with zero network requests."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does Ligature log, save, or upload keystrokes?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. Typed characters live only in a RAM-only 32-character buffer that is volatile-zeroised on every word boundary, shortcut, navigation key, focus switch, idle timeout, and exit. Ligature never calls GetWindowTextW, never writes typed text to disk, and has zero network crates or telemetry in v1."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does Ligature need internet access or administrator privileges?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. Ligature runs completely offline and strictly as a standard user (asInvoker, uiAccess=\"false\"). When an elevated administrator window is focused, Ligature automatically pauses and leaves input untouched."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does Ligature support Nigerian English, Pidgin, and Yoruba/Igbo diacritics?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. Ligature bundles offline packs for Nigerian English (en-NG: names, cities, foods, and institutions like Adebayo, Lagos, jollof, and Paystack) and Nigerian Pidgin (pcm: abeg, wahala, wetin, dey, abi), plus an optional dot-below diacritics helper (o. to ọ, e. to ẹ, s. to ṣ, u. to ụ, n. to ṅ) that never alters i.."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Which Windows apps does Ligature work in—and where does it pause?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Ligature works system-wide in normal editable controls and documents (Notepad, Word, browsers, email, chat). It automatically turns off in password fields, password managers, terminals, code editors/IDEs, remote desktop/VM tools, active IME composition, elevated windows, and fullscreen games. Unknown controls fail closed to Suggest-only."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How do I pause Ligature quickly or undo an unwanted fix?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Press Ctrl+Alt+P at any time to pause or resume Ligature globally. If you press Backspace immediately after any autocorrection, Ligature restores your exact original word and remembers not to re-correct it for that app."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Is Ligature free and open source?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. Ligature is completely free with no accounts, subscriptions, or ads, and is dual-licensed under MIT OR Apache-2.0. You can install it from the Microsoft Store or GitHub Releases, or build it directly from source."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How can I verify Ligature's privacy claims myself?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Disconnect Wi-Fi/Ethernet and check ke-app.exe in Windows Resource Monitor (0 network connections). You can also inspect tauri.conf.json (connect-src 'none') and app.manifest (asInvoker), run cargo test -p ke-app --test privacy_audit, and verify GitHub Release downloads against SHA256SUMS.txt, the CycloneDX SBOM, and build provenance attestations. Free code signing via SignPath Foundation is planned for standalone GitHub downloads; Microsoft Store MSIX packages are signed by Microsoft."
+            }
+          }
+        ]
+      }
+    </script>
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="wrap nav-bar">
+        <a class="brand" href="#top">
+          <svg class="brand-ribbon" width="32" height="18" viewBox="0 0 72 40" fill="none" aria-hidden="true">
+            <path d="M6 31 C16 31, 20 8, 30 8 C39 8, 33 32, 43 32 C52 32, 54 11, 66 13" stroke="currentColor" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="65.5" cy="13" r="2.6" fill="#c8452c" />
+          </svg>
+          <span>Ligature</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#preview">Live preview</a>
+          <a href="#features">Features</a>
+          <a href="#verify">Verify offline</a>
+          <a href="#compare">Compare</a>
+          <a href="#faq">FAQ</a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="top">
+      <div class="wrap hero">
+        <span class="eyebrow">Open source &bull; MIT / Apache-2.0 &bull; Windows 10 (22H2+) &amp; 11</span>
+        <h1>Offline autocorrect &amp; smart typing for Windows 10/11</h1>
+        <p class="lead">
+          Ligature fixes real typos, capitalises sentences and standalone &ldquo;i&rdquo;,
+          repairs semicolon contractions, collapses accidental double words, and surfaces
+          word suggestions system-wide&mdash;with zero keystroke storage and zero network requests.
+        </p>
+
+        <div class="cta-row">
+          <a class="btn btn-primary" href="https://apps.microsoft.com/detail/9P03099J79QC">
+            Get it from Microsoft Store
+          </a>
+          <a class="btn" href="https://github.com/DTA563/Ligature/releases">
+            GitHub Releases (SBOM &amp; SHA-256)
+          </a>
+          <a class="btn" href="https://github.com/DTA563/Ligature">
+            Inspect source on GitHub
+          </a>
+        </div>
+
+        <div class="cinema-card" id="cinema-card" aria-label="Live animation of Ligature fixing prose">
+          <div class="cinema-screen">
+            <span id="cinema-text">I am trying honestly</span>
+            <span class="cinema-cursor" aria-hidden="true"></span>
+          </div>
+          <div class="cinema-note" id="cinema-note">
+            Fixes real typos, capitalises singular &lsquo;i&rsquo;, and preserves &lsquo;honestly&rsquo;.
+          </div>
+        </div>
+
+        <div class="demo-card" id="preview">
+          <label for="demo-input" style="font-weight: 700; display: block; margin-bottom: 0.35rem;">
+            Try typing right here
+          </label>
+          <textarea
+            id="demo-input"
+            class="demo-textarea"
+            placeholder="Try: i am tryong honestly don;t worry the the abeg -- fixed -> nice "
+          ></textarea>
+          <div class="demo-meta">
+            <span id="demo-status">Ready &mdash; type a word followed by Space or punctuation.</span>
+            <span>Simplified in-browser preview &mdash; the real engine runs natively and offline.</span>
+          </div>
+        </div>
+      </div>
+
+      <section id="features">
+        <div class="wrap">
+          <h2>Built for real everyday typing</h2>
+          <p class="lead">
+            A pure-Rust engine runs locally in &lt; 15 MB of dictionary memory with &lt; 5 ms lookup latency and fail-open safety.
+          </p>
+
+          <div class="stats-row">
+            <div class="stat">
+              <strong>65,523</strong>
+              <span>Offline dictionary words (<code>en</code>, <code>en-GB</code>, <code>en-NG</code>, <code>pcm</code>)</span>
+            </div>
+            <div class="stat">
+              <strong>20,000</strong>
+              <span>Offline context bigrams for smarter fixes &amp; next words</span>
+            </div>
+            <div class="stat">
+              <strong>32 chars</strong>
+              <span>Maximum RAM-only active word buffer (volatile-zeroised)</span>
+            </div>
+            <div class="stat">
+              <strong>0 bytes</strong>
+              <span>Typed text saved to disk or sent over the network</span>
+            </div>
+          </div>
+
+          <div class="grid-3">
+            <article class="card">
+              <h3>Non-destructive autocorrect</h3>
+              <p>Productive English inflection protection keeps <em>honestly</em>, <em>complaints</em>, <em>areas</em>, and <em>improved</em> intact while QWERTY proximity scoring fixes <em>tryong</em>, <em>spelllings</em>, and <em>disapointing</em>.</p>
+            </article>
+            <article class="card">
+              <h3>Smart caps &amp; punctuation</h3>
+              <p>Capitalises sentence starts (including after Enter and autocorrected endings), any singular <em>i</em> (including <em>i.</em>), days, unambiguous months, and repairs <em>don;t</em> / <em>it;s</em> / <em>i;m</em>.</p>
+            </article>
+            <article class="card">
+              <h3>Multi-candidate Pill</h3>
+              <p>Non-focusable Paper &amp; Ink Pill offers up to 3 suggestions with <strong>Fix</strong>, <strong>Complete</strong>, and <strong>Next</strong> badges. Press <code>Tab</code>, <code>Ctrl+2</code>, <code>Ctrl+3</code>, or <code>Esc</code>.</p>
+            </article>
+            <article class="card">
+              <h3>Double-word &amp; typography</h3>
+              <p>Collapses accidental repeats like <em>the the</em> &rarr; <em>the</em>, splits run-ons (<em>alot</em>, <em>thankyou</em>), fixes <em>better then</em>, and converts <code>--</code>, <code>-&gt;</code>, <code>&lt;-</code>, <code>&lt;-&gt;</code>, <code>=&gt;</code>, and <code>...</code>.</p>
+            </article>
+            <article class="card">
+              <h3>UK, Nigerian English &amp; Pidgin</h3>
+              <p>First-class bundled packs keep <em>colour</em>, <em>organise</em>, <em>abeg</em>, <em>wahala</em>, <em>jollof</em>, and <em>Lagos</em> untouched, plus optional dot-below Yoruba/Igbo diacritics (<code>o.</code> &rarr; ọ, <code>s.</code> &rarr; ṣ).</p>
+            </article>
+            <article class="card">
+              <h3>Snippets &amp; shorthand pack</h3>
+              <p>Starter snippets (<code>/date</code>, <code>/day</code>, <code>/naira</code> &rarr; &#8358;), opt-in 70-entry shorthand pack, Ledger &ldquo;Keep forever&rdquo; promotion, silent Windows startup, and JSON export/import.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="verify">
+        <div class="wrap">
+          <h2>Verify it yourself in 30 seconds</h2>
+          <p class="lead">
+            Don&rsquo;t take privacy claims on faith. Every guarantee is enforceable and inspectable in the open-source repo.
+          </p>
+          <ol class="verify-list">
+            <li>Disconnect Wi-Fi/Ethernet and watch <code>ke-app.exe</code> in Windows <strong>Resource Monitor &rarr; Network</strong>: <strong>0 connections</strong>.</li>
+            <li>Inspect <code>crates/ke-app/tauri.conf.json</code> (<code>connect-src 'none'</code>) and <code>crates/ke-app/app.manifest</code> (<code>level="asInvoker"</code>, <code>uiAccess="false"</code>).</li>
+            <li>Check every GitHub Release against <code>SHA256SUMS.txt</code>, the CycloneDX 1.5 SBOM (<code>ligature-sbom.cdx.json</code>), and GitHub build provenance attestations.</li>
+            <li>Microsoft Store MSIX packages are signed by Microsoft. Free code signing via <a href="https://signpath.io/">SignPath.io</a> / <a href="https://signpath.org/">SignPath Foundation</a> is planned for standalone GitHub downloads.</li>
+          </ol>
+          <pre><code>cargo tree --workspace -e normal
+cargo deny check
+cargo test -p ke-app --test privacy_audit
+cargo run -p typesim</code></pre>
+        </div>
+      </section>
+
+      <section id="compare">
+        <div class="wrap">
+          <h2>How Ligature compares by category</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Capability</th>
+                  <th>Ligature</th>
+                  <th>Cloud grammar assistants</th>
+                  <th>Windows built-in spellcheck</th>
+                  <th>Text expanders</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Works 100% offline</td>
+                  <td>Yes</td>
+                  <td>No / limited</td>
+                  <td>Yes</td>
+                  <td>Usually</td>
+                </tr>
+                <tr>
+                  <td>Zero keystroke storage or telemetry</td>
+                  <td>Yes (auditable)</td>
+                  <td>No (cloud processing)</td>
+                  <td>Varies by OS setting</td>
+                  <td>Varies</td>
+                </tr>
+                <tr>
+                  <td>Standard user (no admin / no DLL injection)</td>
+                  <td>Yes (<code>asInvoker</code>)</td>
+                  <td>Varies</td>
+                  <td>Built in</td>
+                  <td>Varies</td>
+                </tr>
+                <tr>
+                  <td>Auto-pauses in passwords, terminals &amp; IDEs</td>
+                  <td>Yes (built in)</td>
+                  <td>Partial / manual</td>
+                  <td>App-dependent</td>
+                  <td>Manual rules</td>
+                </tr>
+                <tr>
+                  <td>Nigerian English, Pidgin &amp; diacritics</td>
+                  <td>Built in</td>
+                  <td>Rare / misflagged</td>
+                  <td>Not bundled</td>
+                  <td>Manual only</td>
+                </tr>
+                <tr>
+                  <td>Word suggestions &amp; plain-text snippets</td>
+                  <td>Both (local)</td>
+                  <td>Writing-focused</td>
+                  <td>Basic</td>
+                  <td>Snippets only</td>
+                </tr>
+                <tr>
+                  <td>Open source &amp; free</td>
+                  <td>Yes (MIT / Apache-2.0)</td>
+                  <td>Typically subscription</td>
+                  <td>Closed source</td>
+                  <td>Mixed</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="faq">
+        <div class="wrap">
+          <h2>Frequently asked questions</h2>
+          <div class="faq-list">
+            <details open>
+              <summary>What is the best offline autocorrect app for Windows 11?</summary>
+              <p>Ligature is a free, open-source (MIT OR Apache-2.0) system-wide typing assistant built specifically for Windows 10 (22H2+) and Windows 11 that works 100% offline. It combines a 65,000-word English frequency dictionary, 20,000 bigrams, QWERTY proximity scoring, and a multi-candidate suggestion Pill with zero network requests.</p>
+            </details>
+            <details>
+              <summary>Does Ligature log, save, or upload keystrokes?</summary>
+              <p>No. Typed characters live only in a RAM-only 32-character buffer that is volatile-zeroised on every word boundary, shortcut, navigation key, focus switch, idle timeout, and exit. Ligature never calls GetWindowTextW, never writes typed text to disk, and has zero network crates or telemetry in v1.</p>
+            </details>
+            <details>
+              <summary>Does Ligature need internet access or administrator privileges?</summary>
+              <p>No. Ligature runs completely offline and strictly as a standard user (asInvoker, uiAccess=&quot;false&quot;). When an elevated administrator window is focused, Ligature automatically pauses and leaves input untouched.</p>
+            </details>
+            <details>
+              <summary>Does Ligature support Nigerian English, Pidgin, and Yoruba/Igbo diacritics?</summary>
+              <p>Yes. Ligature bundles offline packs for Nigerian English (en-NG: names, cities, foods, and institutions like Adebayo, Lagos, jollof, and Paystack) and Nigerian Pidgin (pcm: abeg, wahala, wetin, dey, abi), plus an optional dot-below diacritics helper (o. to ọ, e. to ẹ, s. to ṣ, u. to ụ, n. to ṅ) that never alters i..</p>
+            </details>
+            <details>
+              <summary>Which Windows apps does Ligature work in&mdash;and where does it pause?</summary>
+              <p>Ligature works system-wide in normal editable controls and documents (Notepad, Word, browsers, email, chat). It automatically turns off in password fields, password managers, terminals, code editors/IDEs, remote desktop/VM tools, active IME composition, elevated windows, and fullscreen games. Unknown controls fail closed to Suggest-only.</p>
+            </details>
+            <details>
+              <summary>How do I pause Ligature quickly or undo an unwanted fix?</summary>
+              <p>Press Ctrl+Alt+P at any time to pause or resume Ligature globally. If you press Backspace immediately after any autocorrection, Ligature restores your exact original word and remembers not to re-correct it for that app.</p>
+            </details>
+            <details>
+              <summary>Is Ligature free and open source?</summary>
+              <p>Yes. Ligature is completely free with no accounts, subscriptions, or ads, and is dual-licensed under MIT OR Apache-2.0. You can install it from the Microsoft Store or GitHub Releases, or build it directly from source.</p>
+            </details>
+            <details>
+              <summary>How can I verify Ligature&rsquo;s privacy claims myself?</summary>
+              <p>Disconnect Wi-Fi/Ethernet and check ke-app.exe in Windows Resource Monitor (0 network connections). You can also inspect tauri.conf.json (connect-src 'none') and app.manifest (asInvoker), run cargo test -p ke-app --test privacy_audit, and verify GitHub Release downloads against SHA256SUMS.txt, the CycloneDX SBOM, and build provenance attestations. Free code signing via SignPath Foundation is planned for standalone GitHub downloads; Microsoft Store MSIX packages are signed by Microsoft.</p>
+            </details>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="wrap">
+        <div>Ligature &bull; Zero cookies, zero analytics, zero third-party scripts. Dual-licensed MIT OR Apache-2.0.</div>
+        <div class="footer-links">
+          <a href="https://apps.microsoft.com/detail/9P03099J79QC">Microsoft Store</a>
+          <a href="https://github.com/DTA563/Ligature">GitHub</a>
+          <a href="https://github.com/DTA563/Ligature/blob/main/PRIVACY.md">Privacy Policy</a>
+          <a href="https://github.com/DTA563/Ligature/blob/main/SECURITY.md">Security</a>
+          <a href="llms.txt">llms.txt</a>
+          <a href="llms-full.txt">llms-full.txt</a>
+          <a href="sitemap.xml">sitemap.xml</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="demo.js"></script>
+  </body>
+</html>

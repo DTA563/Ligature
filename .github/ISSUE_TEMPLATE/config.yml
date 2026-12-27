@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/DTA563/Ligature/blob/main/SECURITY.md
+    about: Please report security or privacy vulnerabilities responsibly using SECURITY.md.
+  - name: Privacy Guarantee
+    url: https://github.com/DTA563/Ligature/blob/main/PRIVACY.md
+    about: Read how Ligature guarantees zero keystroke storage and zero network activity.

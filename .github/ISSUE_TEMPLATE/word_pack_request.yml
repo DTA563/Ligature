@@ -1,0 +1,29 @@
+name: Dictionary or word pack request
+description: Suggest missing words or false-positive fixes for en, en-GB, en-NG, pcm, or the shorthand pack.
+title: "[Word Pack]: "
+labels: ["dictionary"]
+body:
+  - type: dropdown
+    id: pack
+    attributes:
+      label: Target pack
+      options:
+        - British / Commonwealth English (en-GB)
+        - Nigerian English (en-NG)
+        - Nigerian Pidgin (pcm)
+        - Standard English (en)
+        - Shorthand expansion pack
+    validations:
+      required: true
+  - type: textarea
+    id: words
+    attributes:
+      label: Words or expansions to add/fix
+      placeholder: One per line, e.g. `colour` (preserve) or `alot -> a lot` (split-word fix).
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Brief context or false-positive example
+      placeholder: Explain why this word should be preserved or how it is commonly used.
