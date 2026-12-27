@@ -19,7 +19,7 @@ use crate::ipc::{
 use crate::startup::StartupStateDto;
 
 #[cfg(windows)]
-const PILL_LOGICAL_SIZE: (i32, i32) = (340, 76);
+const PILL_LOGICAL_SIZE: (i32, i32) = (480, 84);
 
 #[cfg(windows)]
 fn notify_observer_reload_if_windows() {
@@ -143,6 +143,26 @@ fn remove_snippet(
     })?;
     notify_observer_reload_if_windows();
     Ok(snippets)
+}
+
+#[tauri::command]
+fn upsert_snippets_batch(
+    state: tauri::State<'_, Mutex<AppController>>,
+    snippets: Vec<SnippetDto>,
+) -> Result<usize, String> {
+    let count = with_controller(&state, |ctrl| ctrl.upsert_snippets_batch(snippets))?;
+    notify_observer_reload_if_windows();
+    Ok(count)
+}
+
+#[tauri::command]
+fn remove_snippets_batch(
+    state: tauri::State<'_, Mutex<AppController>>,
+    triggers: Vec<String>,
+) -> Result<usize, String> {
+    let count = with_controller(&state, |ctrl| ctrl.remove_snippets_batch(triggers))?;
+    notify_observer_reload_if_windows();
+    Ok(count)
 }
 
 #[tauri::command]
@@ -272,6 +292,16 @@ fn export_settings_json(state: tauri::State<'_, Mutex<AppController>>) -> Result
     with_controller(&state, |ctrl| ctrl.export_settings_json())
 }
 
+#[tauri::command]
+fn import_settings_json(
+    state: tauri::State<'_, Mutex<AppController>>,
+    json: String,
+) -> Result<(), String> {
+    with_controller(&state, |ctrl| ctrl.import_settings_json(&json))?;
+    notify_observer_reload_if_windows();
+    Ok(())
+}
+
 /// Positions the floating Pill overlay near the active Windows caret (or window fallback).
 #[cfg(windows)]
 pub fn position_pill_near_caret(
@@ -340,6 +370,8 @@ pub fn run(initial_autocorrect_override: Option<bool>, silent_startup: bool) -> 
             list_words,
             upsert_snippet,
             remove_snippet,
+            upsert_snippets_batch,
+            remove_snippets_batch,
             list_snippets,
             get_options,
             set_strength,
@@ -349,6 +381,7 @@ pub fn run(initial_autocorrect_override: Option<bool>, silent_startup: bool) -> 
             undo_ledger_entry,
             wipe_everything,
             export_settings_json,
+            import_settings_json,
             get_onboarding_completed,
             complete_onboarding,
             get_launch_at_startup,
@@ -413,8 +446,10 @@ pub fn run(initial_autocorrect_override: Option<bool>, silent_startup: bool) -> 
                                 let detail = serde_json::json!({
                                     "visible": true,
                                     "candidate": payload.candidate,
+                                    "alternatives": payload.alternatives,
                                     "placement": placement_str,
                                     "suggestMode": payload.suggest_mode,
+                                    "kind": payload.kind,
                                 });
                                 if let Ok(json) = serde_json::to_string(&detail) {
                                     let script = format!(

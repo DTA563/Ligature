@@ -10,7 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ke_core::{
-    AppMode, Engine, EngineConfig, EngineDecision, KeyCode, SnippetDef, Strength, MAX_BUFFER_CHARS,
+    AppMode, EditPlan, Engine, EngineConfig, EngineDecision, KeyCode, SnippetDef, Strength,
+    SuggestionKind, SuggestionOffer, MAX_BUFFER_CHARS,
 };
 use ke_input::policy::PauseReason;
 use ke_input::queue::{HookSharedState, MetricsSnapshot};
@@ -74,9 +75,11 @@ pub struct RuntimeSyncEvent {
 pub struct PillEventPayload {
     pub visible: bool,
     pub candidate: String,
+    pub alternatives: Vec<String>,
     pub fg_hwnd: isize,
     pub focus_hwnd: isize,
     pub suggest_mode: bool,
+    pub kind: String,
 }
 
 /// Callback type notified when a live external-app fix or undo occurs.
@@ -669,15 +672,22 @@ fn build_engine_from_store(store: &dyn SettingsStore) -> Engine {
 
     let config = EngineConfig {
         strength,
+        enable_en_gb: setting_bool(store, "pack_en_gb", true),
         enable_en_ng: setting_bool(store, "pack_en_ng", true),
         enable_pcm: setting_bool(store, "pack_pcm", true),
         sentence_capitalisation: setting_bool(store, "sentence_capitalisation", true),
         capslock_fix: setting_bool(store, "capslock_fix", true),
         double_space_period: setting_bool(store, "double_space_period", false),
+        smart_punctuation: setting_bool(store, "smart_punctuation", false),
         diacritics_helper: setting_bool(store, "diacritics_helper", true),
+        word_suggestions: setting_bool(store, "word_suggestions", true),
+        double_word_fix: setting_bool(store, "double_word_fix", true),
+        typographic_symbols: setting_bool(store, "typographic_symbols", true),
     };
 
     let mut engine = Engine::with_config(config);
+    let (date, time) = crate::ipc::local_date_time_strings();
+    engine.set_clock_context(date, time);
     for entry in store.list_user_words().unwrap_or_default() {
         engine.add_personal_word(&entry.word);
     }
@@ -836,7 +846,14 @@ pub fn run_tray_app_with_hooks(
             let mut watchdog_ticks = 0_u32;
             let mut recent_word = String::with_capacity(MAX_BUFFER_CHARS * 4);
             let mut last_live_fix: Option<(String, String, String)> = None;
-            let mut active_pill: Option<(isize, Instant)> = None;
+            struct ActivePillState {
+                offer: SuggestionOffer,
+                fg_hwnd: isize,
+                shown_at: Instant,
+                original_word: String,
+                app_id: String,
+            }
+            let mut active_pill: Option<ActivePillState> = None;
 
             if start_enabled {
                 if backend.start_observing().is_ok() {
@@ -871,16 +888,54 @@ pub fn run_tray_app_with_hooks(
                 });
             };
 
-            let dismiss_pill = |slot: &mut Option<(isize, Instant)>| {
+            let dismiss_pill = |slot: &mut Option<ActivePillState>,
+                                backend_ref: &WindowsInputBackend| {
+                backend_ref.set_pill_intercept_armed(false);
+                backend_ref.set_pill_alt_count(0);
                 if slot.take().is_some() {
                     invoke_pill_hook(PillEventPayload {
                         visible: false,
                         candidate: String::new(),
+                        alternatives: Vec::new(),
                         fg_hwnd: 0,
                         focus_hwnd: 0,
                         suggest_mode: false,
+                        kind: String::new(),
                     });
                 }
+            };
+
+            let show_pill = |slot: &mut Option<ActivePillState>,
+                             backend_ref: &WindowsInputBackend,
+                             offer: SuggestionOffer,
+                             original_word: String,
+                             app_id: String| {
+                let (fg_hwnd, focus_hwnd) = backend_ref.active_hwnds();
+                let kind_str = match offer.kind {
+                    SuggestionKind::Correction => "correction",
+                    SuggestionKind::Completion => "completion",
+                    SuggestionKind::NextWord => "nextWord",
+                };
+                let suggest_mode = matches!(offer.kind, SuggestionKind::Correction);
+                let alt_count = u8::try_from(offer.alternatives.len().min(2)).unwrap_or(0);
+                backend_ref.set_pill_alt_count(alt_count);
+                backend_ref.set_pill_intercept_armed(true);
+                invoke_pill_hook(PillEventPayload {
+                    visible: true,
+                    candidate: offer.candidate.clone(),
+                    alternatives: offer.alternatives.clone(),
+                    fg_hwnd,
+                    focus_hwnd,
+                    suggest_mode,
+                    kind: String::from(kind_str),
+                });
+                *slot = Some(ActivePillState {
+                    offer,
+                    fg_hwnd,
+                    shown_at: Instant::now(),
+                    original_word,
+                    app_id,
+                });
             };
 
             while observer_running.load(Ordering::Acquire) {
@@ -890,7 +945,7 @@ pub fn run_tray_app_with_hooks(
                             if backend.is_observing() {
                                 backend.stop_observing();
                                 TRAY_STATE.store(STATE_PAUSED, Ordering::Release);
-                                dismiss_pill(&mut active_pill);
+                                dismiss_pill(&mut active_pill, &backend);
                             } else if backend.start_observing().is_ok() {
                                 TRAY_STATE.store(
                                     active_state(backend.is_autocorrect_enabled()),
@@ -924,7 +979,7 @@ pub fn run_tray_app_with_hooks(
                             } else if !enabled && backend.is_observing() {
                                 backend.stop_observing();
                                 TRAY_STATE.store(STATE_PAUSED, Ordering::Release);
-                                dismiss_pill(&mut active_pill);
+                                dismiss_pill(&mut active_pill, &backend);
                                 zeroize_string(&mut recent_word);
                                 last_live_fix = None;
                             }
@@ -972,7 +1027,7 @@ pub fn run_tray_app_with_hooks(
                             engine = build_engine_from_store(store.as_ref());
                             zeroize_string(&mut recent_word);
                             last_live_fix = None;
-                            dismiss_pill(&mut active_pill);
+                            dismiss_pill(&mut active_pill, &backend);
                             notify_tray(hwnd_raw);
                             emit_status(&backend, suggest_only_global);
                         }
@@ -1002,13 +1057,132 @@ pub fn run_tray_app_with_hooks(
                         let ctx = backend.context();
                         let is_backspace = matches!(ev.key, KeyCode::Backspace);
 
+                        // Safe unmodified `Tab` acceptance, `Ctrl+2`/`Ctrl+3` alt pick, & `Esc` dismissal.
+                        if matches!(ev.key, KeyCode::Tab) && !ev.modifiers.any_shortcut() {
+                            if let Some(pill) = active_pill.take() {
+                                backend.set_pill_intercept_armed(false);
+                                backend.set_pill_alt_count(0);
+                                invoke_pill_hook(PillEventPayload {
+                                    visible: false,
+                                    candidate: String::new(),
+                                    alternatives: Vec::new(),
+                                    fg_hwnd: 0,
+                                    focus_hwnd: 0,
+                                    suggest_mode: false,
+                                    kind: String::new(),
+                                });
+                                let (cur_fg, _) = backend.active_hwnds();
+                                if cur_fg == pill.fg_hwnd {
+                                    let chosen = pill.offer.candidate.clone();
+                                    let plan = match pill.offer.kind {
+                                        SuggestionKind::Correction => EditPlan {
+                                            delete_n: pill.offer.replace_len,
+                                            insert_text: match pill.offer.boundary {
+                                                Some(b) => format!("{chosen}{b}"),
+                                                None => chosen.clone(),
+                                            },
+                                        },
+                                        SuggestionKind::Completion => EditPlan {
+                                            delete_n: pill.offer.replace_len,
+                                            insert_text: format!("{chosen} "),
+                                        },
+                                        SuggestionKind::NextWord => EditPlan {
+                                            delete_n: 0,
+                                            insert_text: format!("{chosen} "),
+                                        },
+                                    };
+                                    if backend.inject_suggestion(&plan).is_ok() {
+                                        engine
+                                            .notify_suggestion_accepted(&pill.offer, &pill.app_id);
+                                        let orig = if matches!(
+                                            pill.offer.kind,
+                                            SuggestionKind::Correction | SuggestionKind::Completion
+                                        ) {
+                                            pill.original_word
+                                        } else {
+                                            String::new()
+                                        };
+                                        invoke_live_fix_hook(orig, chosen, pill.app_id, false);
+                                        zeroize_string(&mut recent_word);
+                                        last_live_fix = None;
+                                    }
+                                }
+                                continue;
+                            }
+                        } else if let KeyCode::PickSuggestion(idx) = ev.key {
+                            let alt_idx = usize::from(idx.saturating_sub(2));
+                            if let Some(pill) = active_pill.take() {
+                                backend.set_pill_intercept_armed(false);
+                                backend.set_pill_alt_count(0);
+                                invoke_pill_hook(PillEventPayload {
+                                    visible: false,
+                                    candidate: String::new(),
+                                    alternatives: Vec::new(),
+                                    fg_hwnd: 0,
+                                    focus_hwnd: 0,
+                                    suggest_mode: false,
+                                    kind: String::new(),
+                                });
+                                let (cur_fg, _) = backend.active_hwnds();
+                                if cur_fg == pill.fg_hwnd {
+                                    if let Some(chosen) =
+                                        pill.offer.alternatives.get(alt_idx).cloned()
+                                    {
+                                        let mut accepted_offer = pill.offer.clone();
+                                        accepted_offer.candidate = chosen.clone();
+                                        let plan = match accepted_offer.kind {
+                                            SuggestionKind::Correction => EditPlan {
+                                                delete_n: accepted_offer.replace_len,
+                                                insert_text: match accepted_offer.boundary {
+                                                    Some(b) => format!("{chosen}{b}"),
+                                                    None => chosen.clone(),
+                                                },
+                                            },
+                                            SuggestionKind::Completion => EditPlan {
+                                                delete_n: accepted_offer.replace_len,
+                                                insert_text: format!("{chosen} "),
+                                            },
+                                            SuggestionKind::NextWord => EditPlan {
+                                                delete_n: 0,
+                                                insert_text: format!("{chosen} "),
+                                            },
+                                        };
+                                        if backend.inject_suggestion(&plan).is_ok() {
+                                            engine.notify_suggestion_accepted(
+                                                &accepted_offer,
+                                                &pill.app_id,
+                                            );
+                                            let orig = if matches!(
+                                                accepted_offer.kind,
+                                                SuggestionKind::Correction
+                                                    | SuggestionKind::Completion
+                                            ) {
+                                                pill.original_word
+                                            } else {
+                                                String::new()
+                                            };
+                                            invoke_live_fix_hook(orig, chosen, pill.app_id, false);
+                                            zeroize_string(&mut recent_word);
+                                            last_live_fix = None;
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        } else if matches!(ev.key, KeyCode::Escape)
+                            && !ev.modifiers.any_shortcut()
+                            && active_pill.is_some()
+                        {
+                            dismiss_pill(&mut active_pill, &backend);
+                            continue;
+                        }
+
                         let mut boundary_ch: Option<char> = None;
                         match &ev.key {
                             KeyCode::Char(ch)
                                 if !matches!(*ch, '.' | ',' | ';' | ':' | '!' | '?' | ')') =>
                             {
                                 last_live_fix = None;
-                                dismiss_pill(&mut active_pill);
                                 if recent_word.chars().count() < MAX_BUFFER_CHARS {
                                     recent_word.push(*ch);
                                 } else {
@@ -1027,12 +1201,18 @@ pub fn run_tray_app_with_hooks(
                             KeyCode::Escape
                             | KeyCode::Tab
                             | KeyCode::Navigation
+                            | KeyCode::PickSuggestion(_)
                             | KeyCode::FocusLost => {
                                 zeroize_string(&mut recent_word);
                                 last_live_fix = None;
-                                dismiss_pill(&mut active_pill);
+                                dismiss_pill(&mut active_pill, &backend);
                             }
                             KeyCode::Backspace => {}
+                        }
+
+                        if boundary_ch.is_some() {
+                            let (date, time) = crate::ipc::local_date_time_strings();
+                            engine.set_clock_context(date, time);
                         }
 
                         match engine.process_event(&ev, &ctx) {
@@ -1046,7 +1226,7 @@ pub fn run_tray_app_with_hooks(
                                         invoke_live_fix_hook(orig, repl, app, true);
                                     }
                                     zeroize_string(&mut recent_word);
-                                    dismiss_pill(&mut active_pill);
+                                    dismiss_pill(&mut active_pill, &backend);
                                 } else {
                                     let original = std::mem::take(&mut recent_word);
                                     if !original.is_empty() {
@@ -1070,30 +1250,62 @@ pub fn run_tray_app_with_hooks(
                                             false,
                                         );
                                     }
-                                    dismiss_pill(&mut active_pill);
+                                    dismiss_pill(&mut active_pill, &backend);
                                 }
                             }
                             EngineDecision::Suggest(candidate) => {
-                                zeroize_string(&mut recent_word);
+                                let original = std::mem::take(&mut recent_word);
                                 last_live_fix = None;
-                                let (fg_hwnd, focus_hwnd) = backend.active_hwnds();
-                                active_pill = Some((fg_hwnd, Instant::now()));
-                                invoke_pill_hook(PillEventPayload {
-                                    visible: true,
+                                let replace_len = engine
+                                    .last_suggest_replace_len()
+                                    .unwrap_or_else(|| original.chars().count() + 1);
+                                let offer = SuggestionOffer {
+                                    kind: SuggestionKind::Correction,
                                     candidate,
-                                    fg_hwnd,
-                                    focus_hwnd,
-                                    suggest_mode: true,
-                                });
+                                    alternatives: engine.last_suggest_alternatives().to_vec(),
+                                    replace_len,
+                                    append_space: false,
+                                    boundary: boundary_ch,
+                                };
+                                show_pill(&mut active_pill, &backend, offer, original, ctx.app_id);
                             }
                             EngineDecision::NoOp => {
                                 if boundary_ch.is_some() {
                                     zeroize_string(&mut recent_word);
-                                    dismiss_pill(&mut active_pill);
                                 } else if is_backspace {
                                     last_live_fix = None;
                                     let _ = recent_word.pop();
-                                    dismiss_pill(&mut active_pill);
+                                }
+
+                                if !is_backspace
+                                    && !matches!(
+                                        ev.key,
+                                        KeyCode::Escape
+                                            | KeyCode::Tab
+                                            | KeyCode::Navigation
+                                            | KeyCode::PickSuggestion(_)
+                                            | KeyCode::FocusLost
+                                    )
+                                {
+                                    if let Some(offer) = engine.live_suggestion(&ctx) {
+                                        let orig =
+                                            if matches!(offer.kind, SuggestionKind::Completion) {
+                                                recent_word.clone()
+                                            } else {
+                                                String::new()
+                                            };
+                                        show_pill(
+                                            &mut active_pill,
+                                            &backend,
+                                            offer,
+                                            orig,
+                                            ctx.app_id,
+                                        );
+                                    } else {
+                                        dismiss_pill(&mut active_pill, &backend);
+                                    }
+                                } else {
+                                    dismiss_pill(&mut active_pill, &backend);
                                 }
                             }
                         }
@@ -1101,9 +1313,11 @@ pub fn run_tray_app_with_hooks(
 
                     let resolved = backend.resolved_context();
                     let (cur_fg, _) = backend.active_hwnds();
-                    if let Some((pill_fg, shown_at)) = active_pill {
-                        if shown_at.elapsed() >= Duration::from_secs(2) || cur_fg != pill_fg {
-                            dismiss_pill(&mut active_pill);
+                    if let Some(ref pill) = active_pill {
+                        if pill.shown_at.elapsed() >= Duration::from_millis(3_500)
+                            || cur_fg != pill.fg_hwnd
+                        {
+                            dismiss_pill(&mut active_pill, &backend);
                         }
                     }
 
@@ -1146,7 +1360,7 @@ pub fn run_tray_app_with_hooks(
                         TRAY_STATE.store(STATE_FAIL_OPEN, Ordering::Release);
                         print_metrics(STATE_FAIL_OPEN, backend.metrics());
                         notify_tray(hwnd_raw);
-                        dismiss_pill(&mut active_pill);
+                        dismiss_pill(&mut active_pill, &backend);
                         emit_status(&backend, suggest_only_global);
                     }
                 }
@@ -1162,7 +1376,7 @@ pub fn run_tray_app_with_hooks(
             }
 
             zeroize_string(&mut recent_word);
-            dismiss_pill(&mut active_pill);
+            dismiss_pill(&mut active_pill, &backend);
             backend.stop_observing();
         })
         .map_err(|err| format!("failed to spawn observer thread: {err}"))?;

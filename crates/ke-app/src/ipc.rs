@@ -5,11 +5,12 @@
 //! configuration, dictionary/snippet rules, aggregate counts, and opt-in
 //! RAM-only Ledger summaries cross this boundary.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use ke_core::{
     AppMode, ContextSnapshot, Engine, EngineConfig, EngineDecision, KeyCode, KeyEvent, Modifiers,
-    SnippetDef, Strength, MAX_BUFFER_CHARS,
+    SnippetDef, Strength, SuggestionKind, MAX_BUFFER_CHARS,
 };
 use ke_input::policy::normalize_exe_name;
 use ke_store::{
@@ -178,6 +179,9 @@ pub struct StatusDto {
     pub network_activity: bool,
     pub ledger_enabled: bool,
     pub dictionary_words: usize,
+    pub fixes_applied: u64,
+    pub chars_saved: u64,
+    pub recent_apps: Vec<String>,
 }
 
 /// Per-application mode rule DTO.
@@ -205,18 +209,32 @@ pub struct SnippetDto {
     pub allow_vars: bool,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Complete engine and UI options payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineOptionsDto {
     pub strength: StrengthDto,
     pub suggest_only_global: bool,
+    #[serde(default = "default_true")]
+    pub enable_en_gb: bool,
     pub enable_en_ng: bool,
     pub enable_pcm: bool,
     pub sentence_capitalisation: bool,
     pub capslock_fix: bool,
     pub double_space_period: bool,
+    #[serde(default)]
+    pub smart_punctuation: bool,
     pub diacritics_helper: bool,
+    #[serde(default = "default_true")]
+    pub word_suggestions: bool,
+    #[serde(default = "default_true")]
+    pub double_word_fix: bool,
+    #[serde(default = "default_true")]
+    pub typographic_symbols: bool,
     pub theme: ThemeModeDto,
     pub dyslexia_font: bool,
     pub hotkey: String,
@@ -227,12 +245,17 @@ impl Default for EngineOptionsDto {
         Self {
             strength: StrengthDto::Standard,
             suggest_only_global: false,
+            enable_en_gb: true,
             enable_en_ng: true,
             enable_pcm: true,
             sentence_capitalisation: true,
             capslock_fix: true,
             double_space_period: false,
+            smart_punctuation: false,
             diacritics_helper: true,
+            word_suggestions: true,
+            double_word_fix: true,
+            typographic_symbols: true,
             theme: ThemeModeDto::System,
             dyslexia_font: false,
             hotkey: String::from("Ctrl+Alt+P"),
@@ -244,12 +267,17 @@ impl EngineOptionsDto {
     fn to_engine_config(&self) -> EngineConfig {
         EngineConfig {
             strength: Strength::from(self.strength),
+            enable_en_gb: self.enable_en_gb,
             enable_en_ng: self.enable_en_ng,
             enable_pcm: self.enable_pcm,
             sentence_capitalisation: self.sentence_capitalisation,
             capslock_fix: self.capslock_fix,
             double_space_period: self.double_space_period,
+            smart_punctuation: self.smart_punctuation,
             diacritics_helper: self.diacritics_helper,
+            word_suggestions: self.word_suggestions,
+            double_word_fix: self.double_word_fix,
+            typographic_symbols: self.typographic_symbols,
         }
     }
 }
@@ -328,6 +356,12 @@ pub struct TestFieldSuggestionDto {
     pub candidate: String,
     pub start_offset: usize,
     pub end_offset: usize,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub append_space: Option<bool>,
+    #[serde(default)]
+    pub alternatives: Option<Vec<String>>,
 }
 
 /// Diff-based Test field evaluation request matching `ui/src/ipc/types.ts`.
@@ -370,6 +404,9 @@ pub struct AppController {
     enabled: bool,
     current_app: Option<String>,
     pause_reason: Option<String>,
+    fixes_applied: u64,
+    chars_saved: u64,
+    recent_apps: VecDeque<String>,
     next_seq: u64,
     test_word: String,
 }
@@ -409,6 +446,9 @@ impl AppController {
             enabled,
             current_app: None,
             pause_reason: None,
+            fixes_applied: 0,
+            chars_saved: 0,
+            recent_apps: VecDeque::with_capacity(8),
             next_seq: 1,
             test_word: String::with_capacity(MAX_BUFFER_CHARS * 4),
         }
@@ -460,7 +500,18 @@ impl AppController {
         app_id: String,
         kept: bool,
     ) {
-        if self.ledger.is_enabled() {
+        if !kept {
+            self.fixes_applied = self.fixes_applied.saturating_add(1);
+            let orig_chars = original.chars().count() as u64;
+            let repl_chars = replacement.chars().count() as u64;
+            let saved = if replacement.starts_with(&original) {
+                repl_chars.saturating_sub(orig_chars)
+            } else {
+                orig_chars
+            };
+            self.chars_saved = self.chars_saved.saturating_add(saved);
+        }
+        if self.ledger.is_enabled() && !original.is_empty() {
             let kind = if kept {
                 LedgerKind::Kept
             } else {
@@ -482,7 +533,15 @@ impl AppController {
         current_app: Option<String>,
         pause_reason: Option<String>,
     ) {
-        self.current_app = current_app.and_then(|exe| normalize_exe_name(&exe));
+        let normalized = current_app.and_then(|exe| normalize_exe_name(&exe));
+        if let Some(ref exe) = normalized {
+            if !matches!(exe.as_str(), "ke-app.exe" | "ligature.exe") {
+                self.recent_apps.retain(|existing| existing != exe);
+                self.recent_apps.push_front(exe.clone());
+                self.recent_apps.truncate(8);
+            }
+        }
+        self.current_app = normalized;
         self.pause_reason = pause_reason;
     }
 
@@ -500,6 +559,9 @@ impl AppController {
             network_activity: false,
             ledger_enabled: self.ledger.is_enabled(),
             dictionary_words: self.engine.dictionary_word_count(),
+            fixes_applied: self.fixes_applied,
+            chars_saved: self.chars_saved,
+            recent_apps: self.recent_apps.iter().cloned().collect(),
         }
     }
 
@@ -630,6 +692,63 @@ impl AppController {
         Ok(())
     }
 
+    /// Inserts or updates a capped batch of snippets (max 500 entries) in a single call.
+    pub fn upsert_snippets_batch(&mut self, snippets: Vec<SnippetDto>) -> Result<usize, String> {
+        const MAX_BATCH: usize = 500;
+        if snippets.len() > MAX_BATCH {
+            return Err(format!("snippet batch exceeds max limit of {MAX_BATCH}"));
+        }
+        let mut count = 0_usize;
+        for snippet in snippets {
+            let trigger = snippet.trigger.trim().to_string();
+            if trigger.is_empty() || snippet.body.trim().is_empty() {
+                continue;
+            }
+            let body: String = snippet
+                .body
+                .chars()
+                .take(ke_core::rules::MAX_SNIPPET_CHARS)
+                .collect();
+            self.store
+                .upsert_snippet(Snippet {
+                    trigger: trigger.clone(),
+                    body: body.clone(),
+                    allow_vars: snippet.allow_vars,
+                })
+                .map_err(|err| err.to_string())?;
+            self.engine.upsert_snippet(SnippetDef {
+                trigger,
+                body,
+                allow_vars: snippet.allow_vars,
+            });
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Removes a capped batch of snippets by trigger (max 500 entries) and rebuilds once.
+    pub fn remove_snippets_batch(&mut self, triggers: Vec<String>) -> Result<usize, String> {
+        const MAX_BATCH: usize = 500;
+        if triggers.len() > MAX_BATCH {
+            return Err(format!("snippet batch exceeds max limit of {MAX_BATCH}"));
+        }
+        let mut count = 0_usize;
+        for raw in triggers {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            self.store
+                .remove_snippet(trimmed)
+                .map_err(|err| err.to_string())?;
+            count += 1;
+        }
+        if count > 0 {
+            self.rebuild_engine();
+        }
+        Ok(count)
+    }
+
     /// Lists all configured snippets.
     pub fn list_snippets(&self) -> Result<Vec<SnippetDto>, String> {
         let snippets = self.store.list_snippets().map_err(|err| err.to_string())?;
@@ -727,7 +846,78 @@ impl AppController {
         self.enabled = false;
         self.current_app = None;
         self.pause_reason = None;
+        self.fixes_applied = 0;
+        self.chars_saved = 0;
+        self.recent_apps.clear();
         self.engine = Engine::new();
+        Ok(())
+    }
+
+    /// Imports settings from JSON produced by [`Self::export_settings_json`].
+    ///
+    /// Rejects payloads larger than 256 KiB and caps rules/words/snippets/never-correct
+    /// lists at 500 entries each. Snippet bodies are truncated to 1024 characters.
+    pub fn import_settings_json(&mut self, json: &str) -> Result<(), String> {
+        const MAX_IMPORT_BYTES: usize = 256 * 1024;
+        const MAX_LIST_ENTRIES: usize = 500;
+        if json.len() > MAX_IMPORT_BYTES {
+            return Err(String::from("settings file exceeds 256 KiB limit"));
+        }
+        let parsed: SettingsExportDto =
+            serde_json::from_str(json).map_err(|err| format!("invalid settings JSON: {err}"))?;
+
+        persist_options(self.store.as_mut(), &parsed.options).map_err(|err| err.to_string())?;
+        self.options = parsed.options;
+
+        for rule in parsed.app_rules.into_iter().take(MAX_LIST_ENTRIES) {
+            if let Some(exe) = normalize_exe_name(&rule.exe) {
+                self.store
+                    .upsert_app_rule(AppRule {
+                        exe,
+                        mode: AppMode::from(rule.mode),
+                    })
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+        for entry in parsed.user_words.into_iter().take(MAX_LIST_ENTRIES) {
+            let word = entry.word.trim().to_string();
+            if !word.is_empty() {
+                self.store
+                    .add_user_word(UserWord {
+                        word,
+                        kind: WordKind::from(entry.kind),
+                    })
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+        for snippet in parsed.snippets.into_iter().take(MAX_LIST_ENTRIES) {
+            let trigger = snippet.trigger.trim().to_string();
+            if !trigger.is_empty() {
+                let body: String = snippet
+                    .body
+                    .chars()
+                    .take(ke_core::rules::MAX_SNIPPET_CHARS)
+                    .collect();
+                self.store
+                    .upsert_snippet(Snippet {
+                        trigger,
+                        body,
+                        allow_vars: snippet.allow_vars,
+                    })
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+        for rule in parsed.never_correct.into_iter().take(MAX_LIST_ENTRIES) {
+            let word = rule.word.trim().to_lowercase();
+            if !word.is_empty() {
+                let app = rule.app.and_then(|a| normalize_exe_name(&a));
+                self.store
+                    .add_never_correct(NeverCorrect { word, app })
+                    .map_err(|err| err.to_string())?;
+            }
+        }
+
+        self.rebuild_engine();
         Ok(())
     }
 
@@ -836,12 +1026,18 @@ impl AppController {
                 boundary_char = Some('\n');
                 original_for_boundary = Some(std::mem::take(&mut self.test_word));
             }
-            KeyCode::Escape | KeyCode::Tab | KeyCode::Navigation | KeyCode::FocusLost => {
+            KeyCode::Escape
+            | KeyCode::Tab
+            | KeyCode::Navigation
+            | KeyCode::PickSuggestion(_)
+            | KeyCode::FocusLost => {
                 zeroize_string(&mut self.test_word);
             }
             KeyCode::Backspace => {}
         }
 
+        let (date, time) = local_date_time_strings();
+        self.engine.set_clock_context(date, time);
         let decision = self.engine.process_event(&event, &ctx);
 
         let result = match decision {
@@ -995,18 +1191,39 @@ impl AppController {
             },
         };
 
+        let (cur_date, cur_time) = local_date_time_strings();
+        self.engine.set_clock_context(cur_date, cur_time);
+
         // 2. Check trailing active word (user still typing mid-word).
         if let Some(word) = extract_trailing_word(&input.next_text) {
-            self.feed_word_into_test_engine(
-                &input.next_text[..input.next_text.len() - word.len()],
-                word,
-                &ctx,
-            );
+            let prefix = &input.next_text[..input.next_text.len() - word.len()];
+            self.feed_word_into_test_engine(prefix, word, &ctx);
+            let live_sugg = self.engine.live_suggestion(&ctx).map(|offer| {
+                let start_u16 = utf16_len(prefix);
+                let word_u16 = utf16_len(word);
+                TestFieldSuggestionDto {
+                    original: word.to_string(),
+                    candidate: offer.candidate,
+                    start_offset: start_u16,
+                    end_offset: start_u16 + word_u16,
+                    kind: Some(String::from(match offer.kind {
+                        SuggestionKind::Correction => "correction",
+                        SuggestionKind::Completion => "completion",
+                        SuggestionKind::NextWord => "nextWord",
+                    })),
+                    append_space: Some(offer.append_space),
+                    alternatives: if offer.alternatives.is_empty() {
+                        None
+                    } else {
+                        Some(offer.alternatives)
+                    },
+                }
+            });
             return TestFieldEvalResultDto {
                 text: input.next_text,
                 buffered_chars: self.engine.buffered_chars(),
                 applied_fix: None,
-                suggestion: None,
+                suggestion: live_sugg,
                 undo_notice: None,
                 undone_word: None,
             };
@@ -1034,6 +1251,68 @@ impl AppController {
                     undo_notice: None,
                     undone_word: None,
                 };
+            }
+        }
+
+        // 3.2. Ellipsis (`...` -> `…`) under typographic symbols.
+        if self.options.typographic_symbols
+            && !suggest_mode
+            && input.next_text.len() == input.previous_text.len() + 1
+            && input.next_text.ends_with("...")
+        {
+            let before_dots = &input.next_text[..input.next_text.len() - 3];
+            let start_u16 = utf16_len(before_dots);
+            self.reset_test_engine_buffer();
+            return TestFieldEvalResultDto {
+                text: format!("{before_dots}…"),
+                buffered_chars: 0,
+                applied_fix: Some(AppliedFixDto {
+                    original: String::from("..."),
+                    replacement: String::from("…"),
+                    app_id: String::from(TEST_APP_ID),
+                    start_offset: start_u16,
+                    end_offset: start_u16 + 1,
+                }),
+                suggestion: None,
+                undo_notice: None,
+                undone_word: None,
+            };
+        }
+
+        // 3.5. Opt-in smart punctuation spacing (`word ,` -> `word,`).
+        if self.options.smart_punctuation
+            && !suggest_mode
+            && input.next_text.len() == input.previous_text.len() + 1
+        {
+            if let Some(punct) = input.next_text.chars().next_back() {
+                if matches!(punct, ',' | '.' | '?' | '!') && input.next_text.len() >= 2 {
+                    let before_punct = &input.next_text[..input.next_text.len() - punct.len_utf8()];
+                    if let Some(before_space) = before_punct.strip_suffix(' ') {
+                        if before_space
+                            .chars()
+                            .next_back()
+                            .is_some_and(char::is_alphanumeric)
+                        {
+                            let start_u16 = utf16_len(before_space);
+                            let punct_str = punct.to_string();
+                            self.reset_test_engine_buffer();
+                            return TestFieldEvalResultDto {
+                                text: format!("{before_space}{punct_str}"),
+                                buffered_chars: 0,
+                                applied_fix: Some(AppliedFixDto {
+                                    original: format!(" {punct_str}"),
+                                    replacement: punct_str,
+                                    app_id: String::from(TEST_APP_ID),
+                                    start_offset: start_u16,
+                                    end_offset: start_u16 + 1,
+                                }),
+                                suggestion: None,
+                                undo_notice: None,
+                                undone_word: None,
+                            };
+                        }
+                    }
+                }
             }
         }
 
@@ -1078,19 +1357,25 @@ impl AppController {
         let original_owned = word.to_string();
 
         match decision {
-            EngineDecision::Suggest(candidate) => TestFieldEvalResultDto {
-                text: input.next_text,
-                buffered_chars: 0,
-                applied_fix: None,
-                suggestion: Some(TestFieldSuggestionDto {
-                    original: original_owned,
-                    candidate,
-                    start_offset: start_u16,
-                    end_offset: start_u16 + word_u16,
-                }),
-                undo_notice: None,
-                undone_word: None,
-            },
+            EngineDecision::Suggest(candidate) => {
+                let alts = self.engine.last_suggest_alternatives().to_vec();
+                TestFieldEvalResultDto {
+                    text: input.next_text,
+                    buffered_chars: 0,
+                    applied_fix: None,
+                    suggestion: Some(TestFieldSuggestionDto {
+                        original: original_owned,
+                        candidate,
+                        start_offset: start_u16,
+                        end_offset: start_u16 + word_u16,
+                        kind: Some(String::from("correction")),
+                        append_space: Some(false),
+                        alternatives: if alts.is_empty() { None } else { Some(alts) },
+                    }),
+                    undo_notice: None,
+                    undone_word: None,
+                }
+            }
             EngineDecision::Replace(plan) => {
                 let (replacement, kept_boundary) =
                     if let Some(stripped) = plan.insert_text.strip_suffix(boundary_ch) {
@@ -1098,10 +1383,22 @@ impl AppController {
                     } else {
                         (plan.insert_text.clone(), false)
                     };
-                let updated_text = if kept_boundary {
-                    format!("{prefix}{replacement}{boundary_ch}{trailing_rest}")
+                let extra = plan.delete_n.saturating_sub(word.chars().count() + 1);
+                let effective_prefix = if extra > 0 {
+                    let keep_chars = prefix.chars().count().saturating_sub(extra);
+                    let cut_byte = prefix
+                        .char_indices()
+                        .nth(keep_chars)
+                        .map_or(prefix.len(), |(idx, _)| idx);
+                    &prefix[..cut_byte]
                 } else {
-                    format!("{prefix}{replacement}{trailing_rest}")
+                    prefix
+                };
+                let eff_start_u16 = utf16_len(effective_prefix);
+                let updated_text = if kept_boundary {
+                    format!("{effective_prefix}{replacement}{boundary_ch}{trailing_rest}")
+                } else {
+                    format!("{effective_prefix}{replacement}{trailing_rest}")
                 };
                 let replacement_u16 = utf16_len(&replacement);
 
@@ -1122,22 +1419,48 @@ impl AppController {
                         original: word.to_string(),
                         replacement,
                         app_id: String::from(TEST_APP_ID),
-                        start_offset: start_u16,
-                        end_offset: start_u16 + replacement_u16,
+                        start_offset: eff_start_u16,
+                        end_offset: eff_start_u16 + replacement_u16,
                     }),
                     suggestion: None,
                     undo_notice: None,
                     undone_word: None,
                 }
             }
-            EngineDecision::NoOp => TestFieldEvalResultDto {
-                text: input.next_text,
-                buffered_chars: 0,
-                applied_fix: None,
-                suggestion: None,
-                undo_notice: None,
-                undone_word: None,
-            },
+            EngineDecision::NoOp => {
+                let next_sugg = if boundary_ch == ' ' {
+                    self.engine.live_suggestion(&ctx).map(|offer| {
+                        let cursor_u16 = utf16_len(&input.next_text);
+                        TestFieldSuggestionDto {
+                            original: String::new(),
+                            candidate: offer.candidate,
+                            start_offset: cursor_u16,
+                            end_offset: cursor_u16,
+                            kind: Some(String::from(match offer.kind {
+                                SuggestionKind::Correction => "correction",
+                                SuggestionKind::Completion => "completion",
+                                SuggestionKind::NextWord => "nextWord",
+                            })),
+                            append_space: Some(offer.append_space),
+                            alternatives: if offer.alternatives.is_empty() {
+                                None
+                            } else {
+                                Some(offer.alternatives)
+                            },
+                        }
+                    })
+                } else {
+                    None
+                };
+                TestFieldEvalResultDto {
+                    text: input.next_text,
+                    buffered_chars: 0,
+                    applied_fix: None,
+                    suggestion: next_sugg,
+                    undo_notice: None,
+                    undone_word: None,
+                }
+            }
         }
     }
 
@@ -1152,18 +1475,20 @@ impl AppController {
             utf16_offset_to_byte_index(&text, suggestion.end_offset),
         ) {
             (Some(start_b), Some(end_b)) if start_b <= end_b && end_b <= text.len() => {
-                format!(
-                    "{}{}{}",
-                    &text[..start_b],
-                    suggestion.candidate,
-                    &text[end_b..]
-                )
+                let after = &text[end_b..];
+                let needs_space = suggestion.append_space.unwrap_or(false)
+                    && !after.starts_with(char::is_whitespace);
+                if needs_space {
+                    format!("{}{} {}", &text[..start_b], suggestion.candidate, after)
+                } else {
+                    format!("{}{}{}", &text[..start_b], suggestion.candidate, after)
+                }
             }
             _ => text,
         };
 
         let ledger_enabled = self.ledger.is_enabled();
-        if ledger_enabled {
+        if ledger_enabled && !suggestion.original.is_empty() {
             let _ = self.ledger.record(
                 suggestion.original,
                 suggestion.candidate,
@@ -1204,10 +1529,22 @@ impl AppController {
         let at_sentence_start = trimmed_prefix.is_empty()
             || trimmed_prefix.ends_with('.')
             || trimmed_prefix.ends_with('!')
-            || trimmed_prefix.ends_with('?');
+            || trimmed_prefix.ends_with('?')
+            || prefix.ends_with('\n');
         if at_sentence_start && self.options.sentence_capitalisation {
             let _ = self.send_test_key(KeyCode::Char('.'), ctx);
             let _ = self.send_test_key(KeyCode::Space, ctx);
+        } else if prefix.ends_with(' ') {
+            if let Some(prev_word) = trimmed_prefix
+                .split_whitespace()
+                .next_back()
+                .filter(|w| !w.is_empty() && w.chars().all(char::is_alphabetic))
+            {
+                for ch in prev_word.chars() {
+                    let _ = self.send_test_key(KeyCode::Char(ch), ctx);
+                }
+                let _ = self.send_test_key(KeyCode::Space, ctx);
+            }
         }
         for ch in word.chars() {
             let _ = self.send_test_key(KeyCode::Char(ch), ctx);
@@ -1284,12 +1621,17 @@ fn load_options_from_store(store: &dyn SettingsStore) -> EngineOptionsDto {
     EngineOptionsDto {
         strength: StrengthDto::from_setting_str(strength_raw.as_deref()),
         suggest_only_global: setting_bool(store, "suggest_only_global", false),
+        enable_en_gb: setting_bool(store, "pack_en_gb", true),
         enable_en_ng: setting_bool(store, "pack_en_ng", true),
         enable_pcm: setting_bool(store, "pack_pcm", true),
         sentence_capitalisation: setting_bool(store, "sentence_capitalisation", true),
         capslock_fix: setting_bool(store, "capslock_fix", true),
         double_space_period: setting_bool(store, "double_space_period", false),
+        smart_punctuation: setting_bool(store, "smart_punctuation", false),
         diacritics_helper: setting_bool(store, "diacritics_helper", true),
+        word_suggestions: setting_bool(store, "word_suggestions", true),
+        double_word_fix: setting_bool(store, "double_word_fix", true),
+        typographic_symbols: setting_bool(store, "typographic_symbols", true),
         theme: ThemeModeDto::from_setting_str(theme_raw.as_deref()),
         dyslexia_font: setting_bool(store, "dyslexia_font", false),
         hotkey,
@@ -1307,6 +1649,10 @@ fn persist_options(
     store.set_setting(
         String::from("suggest_only_global"),
         String::from(bool_str(options.suggest_only_global)),
+    )?;
+    store.set_setting(
+        String::from("pack_en_gb"),
+        String::from(bool_str(options.enable_en_gb)),
     )?;
     store.set_setting(
         String::from("pack_en_ng"),
@@ -1329,8 +1675,24 @@ fn persist_options(
         String::from(bool_str(options.double_space_period)),
     )?;
     store.set_setting(
+        String::from("smart_punctuation"),
+        String::from(bool_str(options.smart_punctuation)),
+    )?;
+    store.set_setting(
         String::from("diacritics_helper"),
         String::from(bool_str(options.diacritics_helper)),
+    )?;
+    store.set_setting(
+        String::from("word_suggestions"),
+        String::from(bool_str(options.word_suggestions)),
+    )?;
+    store.set_setting(
+        String::from("double_word_fix"),
+        String::from(bool_str(options.double_word_fix)),
+    )?;
+    store.set_setting(
+        String::from("typographic_symbols"),
+        String::from(bool_str(options.typographic_symbols)),
     )?;
     store.set_setting(
         String::from("theme"),
@@ -1429,8 +1791,50 @@ fn extract_trailing_boundary_token(text: &str) -> Option<(&str, &str, char, &str
     Some((prefix, word, boundary_ch, trailing_rest))
 }
 
+/// Returns the current local `(YYYY-MM-DD, HH:MM)` clock strings for snippet expansion.
+#[cfg(windows)]
+pub(crate) fn local_date_time_strings() -> (String, String) {
+    // SAFETY: `GetLocalTime` writes the current local system time into a valid local `SYSTEMTIME`.
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    (
+        format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay),
+        format!("{:02}:{:02}", st.wHour, st.wMinute),
+    )
+}
+
+/// Non-Windows fallback returning UTC `(YYYY-MM-DD, HH:MM)` via civil-from-days arithmetic.
+#[cfg(not(windows))]
+pub(crate) fn local_date_time_strings() -> (String, String) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_i64, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+
+    // Howard Hinnant civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (
+        format!("{year:04}-{m:02}-{d:02}"),
+        format!("{hour:02}:{minute:02}"),
+    )
+}
+
 fn build_engine(store: &dyn SettingsStore, options: &EngineOptionsDto) -> Engine {
     let mut engine = Engine::with_config(options.to_engine_config());
+    let (date, time) = local_date_time_strings();
+    engine.set_clock_context(date, time);
     for entry in store.list_user_words().unwrap_or_default() {
         engine.add_personal_word(&entry.word);
     }
@@ -1482,6 +1886,9 @@ mod tests {
             network_activity: false,
             ledger_enabled: false,
             dictionary_words: 1200,
+            fixes_applied: 5,
+            chars_saved: 12,
+            recent_apps: vec![String::from("notepad.exe")],
         };
         let status_json = match serde_json::to_string(&status) {
             Ok(j) => j,
@@ -1629,12 +2036,17 @@ mod tests {
         let custom = EngineOptionsDto {
             strength: StrengthDto::Gentle,
             suggest_only_global: true,
+            enable_en_gb: false,
             enable_en_ng: false,
             enable_pcm: true,
             sentence_capitalisation: false,
             capslock_fix: false,
             double_space_period: true,
+            smart_punctuation: true,
             diacritics_helper: true,
+            word_suggestions: false,
+            double_word_fix: false,
+            typographic_symbols: false,
             theme: ThemeModeDto::Dark,
             dyslexia_font: true,
             hotkey: String::from("Ctrl+Shift+L"),
@@ -1735,5 +2147,97 @@ mod tests {
         let accepted = ctrl.accept_test_field_suggestion(suggest.text, sugg);
         assert_eq!(accepted.text, "ok don't ");
         assert!(accepted.ledger_updated);
+    }
+
+    #[test]
+    fn import_settings_json_round_trips_after_wipe() {
+        let mut ctrl = AppController::in_memory();
+        assert!(ctrl
+            .set_mode(String::from("obsidian.exe"), AppModeDto::Autocorrect)
+            .is_ok());
+        assert!(ctrl
+            .add_word(String::from("Ligature"), WordKindDto::Personal)
+            .is_ok());
+        assert!(ctrl
+            .upsert_snippet(SnippetDto {
+                trigger: String::from("/ty"),
+                body: String::from("Thank you!"),
+                allow_vars: false,
+            })
+            .is_ok());
+        assert!(ctrl.set_strength(StrengthDto::Eager).is_ok());
+
+        let exported = match ctrl.export_settings_json() {
+            Ok(j) => j,
+            Err(err) => panic!("export failed: {err}"),
+        };
+
+        assert!(ctrl.wipe_everything().is_ok());
+        assert!(ctrl.list_apps().is_ok_and(|v| v.is_empty()));
+        assert!(ctrl.list_words().is_ok_and(|v| v.is_empty()));
+        assert!(ctrl.list_snippets().is_ok_and(|v| v.is_empty()));
+
+        assert!(ctrl.import_settings_json(&exported).is_ok());
+        assert_eq!(ctrl.get_options().strength, StrengthDto::Eager);
+        assert_eq!(ctrl.list_apps().map(|v| v.len()), Ok(1));
+        assert_eq!(ctrl.list_words().map(|v| v.len()), Ok(1));
+        assert_eq!(ctrl.list_snippets().map(|v| v.len()), Ok(1));
+    }
+
+    #[test]
+    fn batch_snippets_and_real_local_clock_work() {
+        let (date, time) = local_date_time_strings();
+        assert_eq!(date.len(), 10, "expected YYYY-MM-DD, got {date}");
+        assert!(
+            !date.starts_with("1970"),
+            "clock should not be epoch: {date}"
+        );
+        assert_eq!(time.len(), 5, "expected HH:MM, got {time}");
+        let year = &date[..4];
+
+        let mut ctrl = AppController::in_memory();
+        let added = ctrl.upsert_snippets_batch(vec![
+            SnippetDto {
+                trigger: String::from("abt"),
+                body: String::from("about"),
+                allow_vars: false,
+            },
+            SnippetDto {
+                trigger: String::from("/stamp"),
+                body: String::from("{isodate} {day} {year}"),
+                allow_vars: true,
+            },
+        ]);
+        assert_eq!(added, Ok(2));
+        assert_eq!(ctrl.list_snippets().map(|v| v.len()), Ok(2));
+
+        let eval = ctrl.eval_test_field(TestFieldInputDto {
+            previous_text: String::from("/stamp"),
+            next_text: String::from("/stamp "),
+            key_pressed: Some(String::from(" ")),
+            suggest_only_override: Some(false),
+            last_applied_fix: None,
+        });
+        assert!(
+            eval.text.contains(&date),
+            "expected {date} in {}",
+            eval.text
+        );
+        assert!(eval.text.contains(year), "expected {year} in {}", eval.text);
+        assert!(
+            eval.text.contains("Sunday")
+                || eval.text.contains("Monday")
+                || eval.text.contains("Tuesday")
+                || eval.text.contains("Wednesday")
+                || eval.text.contains("Thursday")
+                || eval.text.contains("Friday")
+                || eval.text.contains("Saturday"),
+            "expected weekday name in {}",
+            eval.text
+        );
+
+        let removed = ctrl.remove_snippets_batch(vec![String::from("abt"), String::from("/stamp")]);
+        assert_eq!(removed, Ok(2));
+        assert!(ctrl.list_snippets().is_ok_and(|v| v.is_empty()));
     }
 }
