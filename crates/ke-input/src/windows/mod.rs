@@ -167,8 +167,70 @@ impl WindowsInputBackend {
         }
     }
 
+    /// Arms or disarms single-shot unmodified `Tab`/`Esc` interception for a visible Pill.
+    pub fn set_pill_intercept_armed(&self, armed: bool) {
+        self.shared.set_pill_intercept_armed(armed);
+        if !armed {
+            self.shared.set_pill_alt_count(0);
+        }
+    }
+
+    /// Sets how many alternative chips (0..=2) are available for `Ctrl+2`/`Ctrl+3`.
+    pub fn set_pill_alt_count(&self, count: u8) {
+        self.shared.set_pill_alt_count(count);
+    }
+
+    /// Injects an explicitly accepted Pill suggestion (`Tab`) in either `SuggestOnly` or
+    /// `Autocorrect` mode while still strictly blocking passwords, elevated windows, IME,
+    /// fullscreen apps, and `AppMode::Off`.
+    pub fn inject_suggestion(&mut self, plan: &EditPlan) -> Result<(), InputError> {
+        if self.shared.is_fail_open() {
+            return Err(InputError::BackendUnavailable(String::from(
+                "fail-open active",
+            )));
+        }
+
+        let resolved = self.resolved_context();
+        if resolved.snapshot.is_blocked() || matches!(resolved.snapshot.mode, AppMode::Off) {
+            self.shared.record_stale_aborted();
+            return Err(InputError::FocusChanged);
+        }
+
+        let latest = self.shared.latest_seq();
+        if self.last_dispatched_seq != 0 && latest != self.last_dispatched_seq {
+            self.shared.record_stale_aborted();
+            return Err(InputError::StaleSequence {
+                expected: self.last_dispatched_seq,
+                latest,
+            });
+        }
+
+        if foreground_hwnd_raw() != self.last_hwnd {
+            self.shared.record_stale_aborted();
+            return Err(InputError::FocusChanged);
+        }
+
+        match inject::send_edit_batch(plan) {
+            Ok(_) => {
+                self.shared.record_fix_applied();
+                Ok(())
+            }
+            Err(err @ InputError::PartialInjection { .. }) => {
+                self.unreliable_hwnds.insert(self.last_hwnd);
+                self.shared.record_inject_failed();
+                Err(err)
+            }
+            Err(err) => {
+                self.shared.record_inject_failed();
+                Err(err)
+            }
+        }
+    }
+
     /// Unhooks `WH_KEYBOARD_LL`, stops the context monitor, and joins worker threads.
     pub fn stop_observing(&mut self) {
+        self.shared.set_pill_intercept_armed(false);
+        self.shared.set_pill_alt_count(0);
         if let Some(handle) = self.hook.take() {
             handle.stop();
         }
@@ -231,6 +293,8 @@ impl InputBackend for WindowsInputBackend {
         let fg_changed = current_hwnd != self.last_hwnd;
         let focus_changed = current_focus != 0 && current_focus != self.last_focus_hwnd;
         if fg_changed || focus_changed {
+            self.shared.set_pill_intercept_armed(false);
+            self.shared.set_pill_alt_count(0);
             self.last_hwnd = current_hwnd;
             if current_focus != 0 || fg_changed {
                 self.last_focus_hwnd = current_focus;
@@ -243,6 +307,8 @@ impl InputBackend for WindowsInputBackend {
         }
 
         if poll_mouse_click() {
+            self.shared.set_pill_intercept_armed(false);
+            self.shared.set_pill_alt_count(0);
             return Some(KeyEvent {
                 key: KeyCode::FocusLost,
                 modifiers: Modifiers::default(),

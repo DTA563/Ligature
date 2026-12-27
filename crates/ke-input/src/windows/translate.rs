@@ -114,6 +114,15 @@ pub fn translate_raw_event(raw: &RawKeyEvent) -> Option<KeyEvent> {
         });
     }
 
+    // Explicit Pill alternative selection (`Ctrl+2` / `Ctrl+3`).
+    if let Some(pick) = pick_index_for(vk_u16, ctrl, alt, win, shift) {
+        return Some(KeyEvent {
+            key: KeyCode::PickSuggestion(pick),
+            modifiers,
+            seq: raw.seq,
+        });
+    }
+
     // If Ctrl/Alt/Win is held (and it isn't AltGr producing a symbol), let ke-core
     // clear its active word buffer without invoking ToUnicodeEx.
     if modifiers.any_shortcut() && !is_alt_gr {
@@ -188,4 +197,28 @@ pub fn translate_raw_event(raw: &RawKeyEvent) -> Option<KeyEvent> {
         modifiers: effective_modifiers,
         seq: raw.seq,
     })
+}
+
+const fn pick_index_for(vk: u16, ctrl: bool, alt: bool, win: bool, shift: bool) -> Option<u8> {
+    if ctrl && !alt && !win && !shift && (vk == 0x32 || vk == 0x33) {
+        Some((vk - 0x30) as u8)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_index_for_matches_ctrl_2_and_ctrl_3_only() {
+        assert_eq!(pick_index_for(0x32, true, false, false, false), Some(2));
+        assert_eq!(pick_index_for(0x33, true, false, false, false), Some(3));
+        assert_eq!(pick_index_for(0x31, true, false, false, false), None);
+        assert_eq!(pick_index_for(0x32, false, false, false, false), None);
+        assert_eq!(pick_index_for(0x32, true, true, false, false), None);
+        assert_eq!(pick_index_for(0x32, true, false, false, true), None);
+        assert_eq!(pick_index_for(0x32, true, false, true, false), None);
+    }
 }

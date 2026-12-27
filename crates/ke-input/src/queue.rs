@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::time::Instant;
 
 use crossbeam_queue::ArrayQueue;
@@ -179,6 +179,11 @@ impl fmt::Display for MetricsSnapshot {
 pub struct HookSharedState {
     queue: ArrayQueue<RawKeyEvent>,
     fail_open: AtomicBool,
+    pill_intercept_armed: AtomicBool,
+    pill_alt_count: AtomicU8,
+    swallow_tab_up: AtomicBool,
+    swallow_esc_up: AtomicBool,
+    swallow_digit_up: AtomicU32,
     next_seq: AtomicU64,
     observed: AtomicU64,
     injected_skipped: AtomicU64,
@@ -203,6 +208,11 @@ impl HookSharedState {
         Self {
             queue: ArrayQueue::new(HOOK_QUEUE_CAPACITY),
             fail_open: AtomicBool::new(false),
+            pill_intercept_armed: AtomicBool::new(false),
+            pill_alt_count: AtomicU8::new(0),
+            swallow_tab_up: AtomicBool::new(false),
+            swallow_esc_up: AtomicBool::new(false),
+            swallow_digit_up: AtomicU32::new(0),
             next_seq: AtomicU64::new(0),
             observed: AtomicU64::new(0),
             injected_skipped: AtomicU64::new(0),
@@ -219,6 +229,11 @@ impl HookSharedState {
     pub fn reset_for_start(&self, now_tick_ms: u32) {
         while self.queue.pop().is_some() {}
         self.fail_open.store(false, Ordering::Release);
+        self.pill_intercept_armed.store(false, Ordering::Release);
+        self.pill_alt_count.store(0, Ordering::Release);
+        self.swallow_tab_up.store(false, Ordering::Release);
+        self.swallow_esc_up.store(false, Ordering::Release);
+        self.swallow_digit_up.store(0, Ordering::Release);
         self.last_event_tick_ms
             .store(now_tick_ms, Ordering::Relaxed);
         self.latency.reset();
@@ -233,6 +248,79 @@ impl HookSharedState {
     /// Trips fail-open so future callbacks exit immediately without intervention.
     pub fn trip_fail_open(&self) {
         self.fail_open.store(true, Ordering::Release);
+        self.pill_intercept_armed.store(false, Ordering::Release);
+        self.pill_alt_count.store(0, Ordering::Release);
+        self.swallow_tab_up.store(false, Ordering::Release);
+        self.swallow_esc_up.store(false, Ordering::Release);
+        self.swallow_digit_up.store(0, Ordering::Release);
+    }
+
+    /// Sets how many alternative chips (0..=2) are available for `Ctrl+2`/`Ctrl+3`.
+    pub fn set_pill_alt_count(&self, count: u8) {
+        self.pill_alt_count.store(count, Ordering::Release);
+    }
+
+    /// Returns how many alternative chips (0..=2) are currently available.
+    #[must_use]
+    pub fn pill_alt_count(&self) -> u8 {
+        self.pill_alt_count.load(Ordering::Acquire)
+    }
+
+    /// Stores the VK code (`0x32`/`0x33`) whose matching key-up should be swallowed.
+    pub fn arm_swallow_digit_up(&self, vk: u32) {
+        self.swallow_digit_up.store(vk, Ordering::Release);
+    }
+
+    /// Returns `true` and clears the flag if `vk` matches the pending swallowed digit key-up.
+    #[must_use]
+    pub fn consume_swallow_digit_up(&self, vk: u32) -> bool {
+        let prev = self.swallow_digit_up.load(Ordering::Acquire);
+        if prev != 0 && prev == vk {
+            self.swallow_digit_up
+                .compare_exchange(prev, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        } else {
+            false
+        }
+    }
+
+    /// Arms or disarms single-shot `Tab`/`Esc` interception while the Pill is visible.
+    pub fn set_pill_intercept_armed(&self, armed: bool) {
+        self.pill_intercept_armed.store(armed, Ordering::Release);
+    }
+
+    /// Returns `true` when a visible Pill wants to intercept unmodified `Tab` or `Esc`.
+    #[must_use]
+    pub fn is_pill_intercept_armed(&self) -> bool {
+        self.pill_intercept_armed.load(Ordering::Acquire)
+    }
+
+    /// Atomically attempts to claim the armed Pill intercept on the hook thread.
+    #[must_use]
+    pub fn take_pill_intercept_armed(&self) -> bool {
+        self.pill_intercept_armed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Marks the matching `VK_TAB` key-up to be swallowed.
+    pub fn arm_swallow_tab_up(&self) {
+        self.swallow_tab_up.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` and clears the flag if a swallowed `VK_TAB` key-up is pending.
+    #[must_use]
+    pub fn consume_swallow_tab_up(&self) -> bool {
+        self.swallow_tab_up.swap(false, Ordering::AcqRel)
+    }
+
+    /// Marks the matching `VK_ESCAPE` key-up to be swallowed.
+    pub fn arm_swallow_esc_up(&self) {
+        self.swallow_esc_up.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` and clears the flag if a swallowed `VK_ESCAPE` key-up is pending.
+    #[must_use]
+    pub fn consume_swallow_esc_up(&self) -> bool {
+        self.swallow_esc_up.swap(false, Ordering::AcqRel)
     }
 
     /// Pops the next queued raw key event on the engine thread.
@@ -496,6 +584,34 @@ mod tests {
 
         assert!(shared.is_fail_open());
         assert_eq!(shared.snapshot().observed, 0);
+    }
+
+    #[test]
+    fn pill_intercept_atomics_reset_on_fail_open_and_restart() {
+        let shared = HookSharedState::new();
+        shared.set_pill_intercept_armed(true);
+        shared.set_pill_alt_count(2);
+        shared.arm_swallow_tab_up();
+        shared.arm_swallow_esc_up();
+        shared.arm_swallow_digit_up(0x32);
+        assert!(shared.is_pill_intercept_armed());
+        assert_eq!(shared.pill_alt_count(), 2);
+
+        shared.trip_fail_open();
+        assert!(!shared.is_pill_intercept_armed());
+        assert_eq!(shared.pill_alt_count(), 0);
+        assert!(!shared.consume_swallow_tab_up());
+        assert!(!shared.consume_swallow_esc_up());
+        assert!(!shared.consume_swallow_digit_up(0x32));
+
+        shared.reset_for_start(10);
+        shared.set_pill_intercept_armed(true);
+        assert!(shared.take_pill_intercept_armed());
+        assert!(!shared.take_pill_intercept_armed());
+        shared.arm_swallow_digit_up(0x33);
+        assert!(!shared.consume_swallow_digit_up(0x32));
+        assert!(shared.consume_swallow_digit_up(0x33));
+        assert!(!shared.consume_swallow_digit_up(0x33));
     }
 
     #[test]

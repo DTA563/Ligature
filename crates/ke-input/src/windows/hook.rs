@@ -9,13 +9,14 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LMENU,
-    VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_LCONTROL,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG,
-    PM_NOREMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_QUIT, WM_SYSKEYDOWN,
+    PM_NOREMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::queue::{
@@ -87,10 +88,12 @@ unsafe extern "system" fn low_level_keyboard_proc(
     w_param: WPARAM,
     l_param: LPARAM,
 ) -> LRESULT {
+    let mut swallow = false;
     let result = catch_unwind(AssertUnwindSafe(|| {
         if n_code >= 0 {
             let msg = u32::try_from(w_param.0).unwrap_or(0);
             let is_key_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_key_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             if l_param.0 != 0 {
                 // SAFETY: Under `WH_KEYBOARD_LL` with `n_code >= 0` and non-null
                 // `l_param`, Windows guarantees `l_param` points to a valid
@@ -102,11 +105,61 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     } else {
                         kbd.flags.0
                     };
-                    let mod_flags = if is_key_down && (flags & LLKHF_INJECTED_FLAG) == 0 {
+                    let injected = (flags & LLKHF_INJECTED_FLAG) != 0;
+                    let mod_flags = if is_key_down && !injected {
                         snapshot_hook_mod_flags()
                     } else {
                         0
                     };
+
+                    let vk_raw = kbd.vkCode;
+                    let vk = VIRTUAL_KEY(u16::try_from(vk_raw).unwrap_or(0));
+                    let no_shortcut_mods = (mod_flags
+                        & (MOD_FLAG_SHIFT
+                            | MOD_FLAG_LCTRL
+                            | MOD_FLAG_RCTRL
+                            | MOD_FLAG_LALT
+                            | MOD_FLAG_RALT
+                            | MOD_FLAG_WIN))
+                        == 0;
+                    let ctrl_only = (mod_flags & (MOD_FLAG_LCTRL | MOD_FLAG_RCTRL)) != 0
+                        && (mod_flags
+                            & (MOD_FLAG_SHIFT | MOD_FLAG_LALT | MOD_FLAG_RALT | MOD_FLAG_WIN))
+                            == 0;
+
+                    if !shared.is_fail_open() && !injected {
+                        if is_key_down
+                            && (vk == VK_TAB || vk == VK_ESCAPE)
+                            && no_shortcut_mods
+                            && shared.take_pill_intercept_armed()
+                        {
+                            if vk == VK_TAB {
+                                shared.arm_swallow_tab_up();
+                            } else {
+                                shared.arm_swallow_esc_up();
+                            }
+                            shared.set_pill_alt_count(0);
+                            swallow = true;
+                        } else if is_key_down
+                            && ctrl_only
+                            && matches!(vk_raw, 0x32 | 0x33)
+                            && u8::try_from(vk_raw - 0x31).unwrap_or(u8::MAX)
+                                <= shared.pill_alt_count()
+                            && shared.take_pill_intercept_armed()
+                        {
+                            shared.set_pill_alt_count(0);
+                            shared.arm_swallow_digit_up(vk_raw);
+                            swallow = true;
+                        } else if is_key_up
+                            && ((vk == VK_TAB && shared.consume_swallow_tab_up())
+                                || (vk == VK_ESCAPE && shared.consume_swallow_esc_up())
+                                || (matches!(vk_raw, 0x32 | 0x33)
+                                    && shared.consume_swallow_digit_up(vk_raw)))
+                        {
+                            swallow = true;
+                        }
+                    }
+
                     handle_raw_hook_event_with_mods(
                         shared,
                         kbd.vkCode,
@@ -122,9 +175,14 @@ unsafe extern "system" fn low_level_keyboard_proc(
     }));
 
     if result.is_err() {
+        swallow = false;
         if let Some(shared) = HOOK_SHARED.get() {
             shared.trip_fail_open();
         }
+    }
+
+    if swallow {
+        return LRESULT(1);
     }
 
     // SAFETY: Always pass events along the Windows hook chain without blocking.
