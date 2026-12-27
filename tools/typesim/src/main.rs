@@ -79,7 +79,11 @@ fn replay(fixture: &Fixture) -> Result<String, String> {
                     doc.pop();
                 }
                 KeyCode::Enter => doc.push('\n'),
-                KeyCode::Tab | KeyCode::Escape | KeyCode::Navigation | KeyCode::FocusLost => {}
+                KeyCode::Tab
+                | KeyCode::Escape
+                | KeyCode::Navigation
+                | KeyCode::PickSuggestion(_)
+                | KeyCode::FocusLost => {}
             }
         }
 
@@ -313,6 +317,14 @@ fn all_fixtures() -> Vec<Fixture> {
             "fp_code_urls_emails_paths",
             "camelCase snake_case v2 https://ligature.app david@example.com C:\\Users\\david ",
         ),
+        (
+            "fp_valid_english_inflections",
+            "honestly currently areas improved complaints disappointing spelling punctuation suggesting ",
+        ),
+        (
+            "fp_ambiguous_nouns_and_semicolon_clause",
+            "may march august windows it; then ",
+        ),
     ];
     for (name, input) in fp_inputs {
         fixtures.push(Fixture {
@@ -320,6 +332,119 @@ fn all_fixtures() -> Vec<Fixture> {
             ..default_fixture(name, notepad.clone(), text_events(input), input)
         });
     }
+
+    // Phase 1+2+3 real-world typo, punctuation, contraction, and capitalisation fixtures.
+    fixtures.push(default_fixture(
+        "typo_tryong_context",
+        notepad.clone(),
+        text_events("i am tryong "),
+        "I am trying ",
+    ));
+    fixtures.push(default_fixture(
+        "typo_ine_context",
+        notepad.clone(),
+        text_events("just ine of "),
+        "just one of ",
+    ));
+    fixtures.push(default_fixture(
+        "typo_spelllings_bounce",
+        notepad.clone(),
+        text_events("bad spelllings "),
+        "bad spellings ",
+    ));
+    fixtures.push(default_fixture(
+        "typo_disapointing_double",
+        notepad.clone(),
+        text_events("still disapointing "),
+        "still disappointing ",
+    ));
+    fixtures.push(Fixture {
+        config: EngineConfig {
+            diacritics_helper: true,
+            ..EngineConfig::default()
+        },
+        ..default_fixture(
+            "singular_i_and_periods_with_diacritics",
+            notepad.clone(),
+            text_events("yes i. next i, i? i! i'm i've i'll i'd complaints. chrome. "),
+            "yes I. Next I, I? I! I'm I've I'll I'd complaints. Chrome. ",
+        )
+    });
+    fixtures.push(default_fixture(
+        "semicolon_contractions",
+        notepad.clone(),
+        text_events("don;t it;s i;m can;t let;s "),
+        "don't it's I'm can't let's ",
+    ));
+    fixtures.push(default_fixture(
+        "expanded_contractions",
+        notepad.clone(),
+        text_events("thats whats heres theres wheres whos hows youve theyve hadnt wouldve "),
+        "that's what's here's there's where's who's how's you've they've hadn't would've ",
+    ));
+    fixtures.push(default_fixture(
+        "contextual_lets",
+        notepad.clone(),
+        text_events("so lets go and he lets me "),
+        "so let's go and he lets me ",
+    ));
+    fixtures.push(default_fixture(
+        "sentence_cap_after_autocorrect",
+        notepad.clone(),
+        text_events("i dont. hello "),
+        "I don't. Hello ",
+    ));
+    fixtures.push(default_fixture(
+        "newline_capitalisation",
+        notepad.clone(),
+        text_events("first line\nsecond line "),
+        "first line\nSecond line ",
+    ));
+    fixtures.push(default_fixture(
+        "canonical_proper_nouns",
+        notepad.clone(),
+        text_events("monday january nigeria lagos english "),
+        "Monday January Nigeria Lagos English ",
+    ));
+    fixtures.push(default_fixture(
+        "double_word_collapse",
+        notepad.clone(),
+        text_events("the the and and that that "),
+        "the and that that ",
+    ));
+    fixtures.push(default_fixture(
+        "typographic_symbols_and_cli_flag_guard",
+        notepad.clone(),
+        text_events("a -- b -> c <- d <-> e => f --help "),
+        "a — b → c ← d ↔ e ⇒ f --help ",
+    ));
+    fixtures.push(Fixture {
+        is_false_positive_guard: true,
+        ..default_fixture(
+            "en_gb_commonwealth_spellings",
+            notepad.clone(),
+            text_events("colour behaviour organise centre "),
+            "colour behaviour organise centre ",
+        )
+    });
+    fixtures.push(default_fixture(
+        "unambiguous_split_words",
+        notepad.clone(),
+        text_events("alot thankyou atleast incase "),
+        "a lot thank you at least in case ",
+    ));
+    fixtures.push(default_fixture(
+        "contextual_word_fixes_and_guards",
+        notepad.clone(),
+        text_events("better then should of away form better, then a different form "),
+        "better than should have away from better, then a different form ",
+    ));
+    fixtures.push(default_fixture(
+        "ellipsis_and_smart_punctuation",
+        notepad.clone(),
+        text_events("wait... ok.. "),
+        "wait… Ok.. ",
+    ));
 
     fixtures
 }
